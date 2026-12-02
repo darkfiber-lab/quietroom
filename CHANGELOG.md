@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+Compatible with 5.0 servers and clients (protocol 5); only the GUI changes.
+
+### Fixed
+- **GUI: the incoming-file dialog could not be closed after the sender cancelled** — if the sender withdrew a file offer while the dialog was showing, it stayed open, and Accept and Decline only reported an error. The dialog now closes when its offer is withdrawn, and Accept and Decline always close it.
+
+---
+
 ## [5.0.0] - 2026-12-02
 
 Protocol 5: not compatible with 4.x servers and clients. Update the server and every client (CLI, GUI, Python connector) together.

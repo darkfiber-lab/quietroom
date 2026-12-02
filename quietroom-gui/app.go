@@ -585,13 +585,16 @@ func (a *App) handleEvent(e client.Event) {
 		a.notify("File received from "+t.Peer, "") // a hash mismatch arrives as EvFileFailed
 
 	case client.EvFileFailed:
-		name := ""
+		name, id := "", ""
 		if e.Transfer != nil {
-			name = e.Transfer.Name
+			name, id = e.Transfer.Name, e.Transfer.ID
 		}
+		// The ID lets the frontend close the offer dialog when the sender
+		// withdraws an offer it is still showing.
 		a.emit(a.ctx, "file_failed", map[string]interface{}{
-			"filename": name,
-			"reason":   e.Text,
+			"transferID": id,
+			"filename":   name,
+			"reason":     e.Text,
 		})
 	}
 }
