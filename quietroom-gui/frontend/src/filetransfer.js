@@ -27,27 +27,29 @@ export const FileTransfer = {
   init(app) {
     _app = app
 
+    // The dialog closes whatever the answer's outcome: an offer the sender
+    // has withdrawn meanwhile cannot be answered, and must not keep the
+    // dialog open.
     document.getElementById('btn-accept-file').addEventListener('click', async () => {
-      if (!_pendingTransferID) return
+      const id = _closeRequest()
+      if (!id) return
       try {
-        await window.go.main.App.AcceptFileTransfer(_pendingTransferID)
-        app.closeModal('modal-file-request')
-        Chat.appendSystem(`Accepted file transfer ${_pendingTransferID}`)
+        await window.go.main.App.AcceptFileTransfer(id)
+        Chat.appendSystem(`Accepted file transfer ${id}`)
       } catch (e) {
         Chat.appendSystem(`Error accepting transfer: ${e}`)
       }
     })
 
     document.getElementById('btn-decline-file').addEventListener('click', async () => {
-      if (!_pendingTransferID) return
+      const id = _closeRequest()
+      if (!id) return
       try {
-        await window.go.main.App.DeclineFileTransfer(_pendingTransferID)
-        app.closeModal('modal-file-request')
-        Chat.appendSystem(`Declined file transfer from ${_pendingTransferID}`)
+        await window.go.main.App.DeclineFileTransfer(id)
+        Chat.appendSystem(`Declined file transfer ${id}`)
       } catch (e) {
         Chat.appendSystem(`Error declining transfer: ${e}`)
       }
-      _pendingTransferID = null
     })
   },
 
@@ -130,6 +132,8 @@ export const FileTransfer = {
   },
 
   failTransfer(data) {
+    // The sender withdrew (or the server ended) the offer being shown.
+    if (data.transferID && data.transferID === _pendingTransferID) _closeRequest()
     document.getElementById('transfer-bar').classList.add('hidden')
     Chat.appendSystem(`✗ File transfer${data.filename ? ' of ' + data.filename : ''} ended: ${data.reason}`)
   },
@@ -153,6 +157,14 @@ export const FileTransfer = {
       )
     }
   },
+}
+
+// Closes the offer dialog and returns the transfer it was showing.
+function _closeRequest() {
+  const id = _pendingTransferID
+  _pendingTransferID = null
+  _app.closeModal('modal-file-request')
+  return id
 }
 
 function _escHtml(s) {

@@ -281,6 +281,24 @@ func TestGUIBackend(t *testing.T) {
 		return e.Kind == client.EvFileFailed && strings.Contains(e.Text, "declined")
 	})
 
+	// The sender withdraws an offer the GUI is still showing: the failure
+	// names the transfer, so the frontend can close the offer dialog.
+	alice.C.OfferFile("gui", p)
+	req = rec.wait("file_request", nil)
+	withdrawn := fmt.Sprint(req.data["transferID"])
+	// The offer can reach the GUI before alice's client has the server's
+	// confirmation with the ID: wait for it before cancelling.
+	alice.Wait("offer registered", wait, func(e client.Event) bool {
+		return e.Kind == client.EvFileOffered && e.Transfer != nil && e.Transfer.ID == withdrawn
+	})
+	if err := alice.C.CancelFile(withdrawn); err != nil {
+		t.Fatal(err)
+	}
+	rec.wait("file_failed", map[string]string{"transferID": withdrawn, "filename": "photo.jpg"})
+	if err := a.DeclineFileTransfer(withdrawn); err == nil {
+		t.Fatal("declining a withdrawn offer succeeded")
+	}
+
 	// Cancelling a running transfer.
 	big := makeFile(t, alice.Dir, "big.bin", 256<<20)
 	alice.C.OfferFile("gui", big)
