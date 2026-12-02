@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [5.1.0] - 2026-12-02
 
 Compatible with 5.0 servers and clients (protocol 5); only the GUI changes.
 
