@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [5.0.0] - 2026-12-02
 
 Protocol 5: not compatible with 4.x servers and clients. Update the server and every client (CLI, GUI, Python connector) together.
 
