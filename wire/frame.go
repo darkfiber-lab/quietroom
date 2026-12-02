@@ -33,7 +33,7 @@ import (
 )
 
 // Version is the protocol version announced in the hello message.
-const Version = 4
+const Version = 5
 
 // Frame types.
 const (

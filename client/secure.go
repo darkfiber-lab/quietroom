@@ -138,11 +138,11 @@ func cleanIncoming(t string) (string, bool) {
 
 // ── Peers ───────────────────────────────────────────────────────────
 
-func (c *Client) addPeer(name, kx, sk string) {
+func (c *Client) addPeer(name, kx, sk, ek string) {
 	if !wire.ValidUsername(name) || strings.EqualFold(name, c.user) {
 		return
 	}
-	pub, err := e2e.ParsePublicKeys(kx, sk)
+	pub, err := e2e.ParsePublicKeys(kx, sk, ek)
 	if err != nil {
 		return
 	}
@@ -151,6 +151,12 @@ func (c *Client) addPeer(name, kx, sk string) {
 		return
 	}
 	c.smu.Lock()
+	if old := c.peerFor(name); old != nil && old.pub.Equal(pub) {
+		// The same session announced again: keep the channel, whose kem
+		// message may already be on its way.
+		c.smu.Unlock()
+		return
+	}
 	c.sec.peers[wire.UsernameKey(name)] = &peer{name: name, pub: pub, pair: pair}
 	close(c.sec.newPeer)
 	c.sec.newPeer = make(chan struct{})
@@ -240,7 +246,7 @@ func (c *Client) sendDM(to, text string) error {
 		c.emitAsync(Event{Kind: EvError, Text: fmt.Sprintf("User '%s' is not online.", to)})
 		return nil
 	}
-	n, ct, err := p.pair.Seal(wire.TDM, marshal(textBody{Text: text}))
+	n, ct, err := c.sealPair(p, wire.TDM, marshal(textBody{Text: text}))
 	if err != nil {
 		return err
 	}
@@ -273,6 +279,32 @@ func (c *Client) handleDM(m wire.Msg) {
 		return
 	}
 	c.emit(Event{Kind: EvDM, From: m.From, To: m.To, Text: text, Time: m.Time})
+}
+
+// sealPair encrypts a pairwise message to a member, first sending our
+// ML-KEM ciphertext if this is the first message on the channel (the
+// server relays it ahead of the message). Caller holds smu.
+func (c *Client) sealPair(p *peer, kind string, plain []byte) (uint32, []byte, error) {
+	if kem := p.pair.TakeKEM(); kem != nil {
+		if err := c.send(wire.Msg{T: wire.TKEM, To: p.name, CT: e2e.Encode(kem)}); err != nil {
+			return 0, nil, err
+		}
+	}
+	return p.pair.Seal(kind, plain)
+}
+
+// handleKEM starts the receiving side of the channel with a member.
+func (c *Client) handleKEM(m wire.Msg) {
+	ct, err := e2e.Decode(m.CT, e2e.KEMLen)
+	if err != nil {
+		return
+	}
+	c.smu.Lock()
+	p := c.peerFor(m.From)
+	c.smu.Unlock()
+	if p != nil {
+		p.pair.AcceptKEM(ct) // a second or broken one is refused; the channel stays as it was
+	}
 }
 
 // openPair decrypts a pairwise message from a member.
@@ -330,7 +362,7 @@ func (c *Client) sendRoomKey(r *secureRoom, name string, mb *member, fromStart b
 		Room: r.name, Proof: e2e.Encode(r.secret.Proof(c.user, c.sec.id.Public())),
 		KID: k.KID, CK: e2e.Encode(k.CK), N: k.N,
 	}
-	n, ct, err := p.pair.Seal(wire.TRoomKey, marshal(body))
+	n, ct, err := c.sealPair(p, wire.TRoomKey, marshal(body))
 	if err != nil {
 		return
 	}

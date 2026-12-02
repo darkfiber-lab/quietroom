@@ -1,6 +1,6 @@
-# End-to-end encryption (protocol 4)
+# End-to-end encryption (protocol 5)
 
-QuietRoom 4 encrypts **direct messages, file transfers and password rooms**
+QuietRoom encrypts **direct messages, file transfers and password rooms**
 between clients. The server relays ciphertext it cannot read. The lobby and
 rooms without a password stay readable by the server: they are public to
 everyone holding the access file, and a server could join them like any
@@ -21,7 +21,10 @@ The server, or anyone who controls it, must not be able to:
 - read direct messages, file names, file contents or password-room messages;
 - forge or alter them without detection;
 - join a password room as a member without knowing the password;
-- read earlier messages with keys stolen later (forward secrecy).
+- read earlier messages with keys stolen later (forward secrecy);
+- read recorded messages later with a quantum computer ("harvest now,
+  decrypt later"): every pairwise channel is keyed by X25519 **and**
+  ML-KEM-768, so recorded traffic stays private unless both are broken.
 
 Out of scope, by design or by nature:
 
@@ -37,12 +40,17 @@ Out of scope, by design or by nature:
   only a strong password makes guessing hopeless.
 - **Compromised devices.** A member's computer that is compromised exposes
   what that member can read.
+- **Live attacks by a quantum computer.** Signatures (Ed25519) and the
+  access key (ECDSA P-256) are not post-quantum. Breaking them only matters
+  while a session is running (to forge messages or log in), not for
+  recorded traffic. Safety numbers also cover the ML-KEM key, so a
+  substituted one is detected like any other.
 
 ## Primitives
 
 | Purpose | Primitive |
 |---|---|
-| Key agreement | X25519 |
+| Key agreement | X25519 + ML-KEM-768 (FIPS 203), hybrid |
 | Signatures (room messages) | Ed25519 |
 | Key derivation | HKDF-SHA256, HMAC-SHA256 |
 | Encryption | ChaCha20-Poly1305 |
@@ -51,28 +59,46 @@ Out of scope, by design or by nature:
 
 Every input to HKDF, an AAD, a MAC or a signature is built with `pack`: each
 field prefixed with its length as a 4-byte big-endian integer, so fields can
-never run into each other. Labels (`"QuietRoom v4 ..."`) separate every use.
+never run into each other. Labels (`"QuietRoom v5 ..."`) separate every use.
 
 Plaintexts are padded before encryption: `0x80` and zero bytes up to the next
 power of two (at least 64 bytes, at most 32 KiB).
 
 ## Session keys
 
-On connecting, a client creates an X25519 key pair (`kx`) and an Ed25519 key
-pair (`sk`) and sends the public halves in `hello`. The server checks their
-format and relays them: to the newcomer, a `peer` message for everyone already
-online; to everyone, the newcomer's keys in its `joined` notice.
+On connecting, a client creates an X25519 key pair (`kx`), an Ed25519 key
+pair (`sk`) and an ML-KEM-768 key pair (`ek`, the encapsulation key) and
+sends the public halves in `hello`. The server checks their format (for
+`ek`, the encoding check FIPS 203 requires) and relays them: to the
+newcomer, a `peer` message for everyone already online; to everyone, the
+newcomer's keys in its `joined` notice.
 
 ## Direct messages, file offers and room keys: pairwise channels
 
-Two members derive a shared channel from their session keys:
+Each direction of a channel has its own chain key `ck`. The sender derives it
+from X25519 between the two session keys and an ML-KEM-768 secret it
+encapsulates to the recipient's `ek`:
 
 ```
-shared = X25519(my kx, their kx)
-lo, hi = the two key sets, ordered by kx bytes
-okm    = HKDF(shared, info = pack("QuietRoom v4 pair", lo.kx, lo.sk, hi.kx, hi.sk), 64 bytes)
-chain lo→hi = okm[0:32], chain hi→lo = okm[32:64]
+x        = X25519(sender kx, recipient kx)
+(k, c)   = ML-KEM-768.Encapsulate(recipient ek)
+ck       = HKDF(x ‖ k, info = pack("QuietRoom v5 pair",
+                sender kx, sender sk, sender ek, recipient kx, recipient sk, recipient ek, c), 32 bytes)
 ```
+
+The sender sends `c` once, in a `kem` message to the recipient, before its
+first message on the channel (direct message, file offer or room key); the
+recipient decapsulates it and derives the same `ck`. The server relays a
+member's messages to another member in order, so `c` always arrives first.
+It relays one `kem` message per sender, recipient and session and drops any
+further ones, and does not count them against rate limits: losing it would
+leave the channel unreadable for the session. A recipient also accepts only
+one; a made-up `c` (or a substituted `ek`) gives the two sides different
+chains, so messages fail to decrypt rather than leak.
+
+Reading a direction needs both secrets: `x` (classical) and `k`
+(post-quantum). The info binds both members' keys and `c`, as hybrid
+combiners such as X-Wing do.
 
 Each direction is a KDF chain (as in Signal's symmetric ratchet): message key
 `mk = HMAC(ck, 0x01)`, next chain key `ck = HMAC(ck, 0x02)`. Message `n` is
@@ -80,7 +106,7 @@ encrypted with its own `mk` (so a zero nonce is safe):
 
 ```
 ct  = ChaCha20-Poly1305(mk, nonce 0, pad(payload),
-                        aad = pack("QuietRoom v4 pair message", wire type, sender kx, recipient kx, n))
+                        aad = pack("QuietRoom v5 pair message", wire type, sender kx, recipient kx, n))
 ```
 
 The wire type (`dm`, `file_offer`, `rkey`) is authenticated, so the server
@@ -102,8 +128,8 @@ Payloads are JSON: `{"text": ...}` for a DM; for a file offer
 Each member's session has a 30-digit number:
 
 ```
-h = SHA-512(pack("QuietRoom v4 safety number", lower(name), kx‖sk))
-repeat 5200 times: h = SHA-512(h ‖ kx‖sk)
+h = SHA-512(pack("QuietRoom v5 safety number", lower(name), kx‖sk‖ek))
+repeat 5200 times: h = SHA-512(h ‖ kx‖sk‖ek)
 number = six groups of five digits from h[0:30] (each 5 bytes mod 100000)
 ```
 
@@ -123,7 +149,7 @@ file); the last chunk is padded with zeros. The server sees only the
 encrypted size, which reveals the file size to the nearest chunk.
 
 ```
-chunk i = ChaCha20-Poly1305(file key, nonce = i (8 bytes, big-endian) ‖ 0 0 0 ‖ last, chunk, aad = "QuietRoom v4 file")
+chunk i = ChaCha20-Poly1305(file key, nonce = i (8 bytes, big-endian) ‖ 0 0 0 ‖ last, chunk, aad = "QuietRoom v5 file")
 ```
 
 `last` is 1 only for the final chunk (as in the STREAM construction), so
@@ -136,10 +162,10 @@ encrypted bytes; senders only send whole chunks.
 ### Password to keys
 
 ```
-salt     = SHA-256(pack("QuietRoom v4 room salt", room name))
+salt     = SHA-256(pack("QuietRoom v5 room salt", room name))
 secret   = Argon2id(password, salt, t=3, m=64 MiB, p=4, 32 bytes)
-verifier = HKDF(secret, info = "QuietRoom v4 room verifier")
-auth     = HKDF(secret, info = "QuietRoom v4 room auth")
+verifier = HKDF(secret, info = "QuietRoom v5 room verifier")
+auth     = HKDF(secret, info = "QuietRoom v5 room auth")
 ```
 
 The salt comes from the room name, so nothing needs to be stored. The password
@@ -152,7 +178,7 @@ never leaves the client.
    joiners presenting the same verifier. This only stops people without the
    password from wasting room resources; it is not what protects the content.
 2. The new member broadcasts `rhello{room, proof}` with
-   `proof = HMAC(auth, pack("QuietRoom v4 room member", room, lower(name), kx, sk))`.
+   `proof = HMAC(auth, pack("QuietRoom v5 room member", room, lower(name), kx, sk, ek))`.
 3. Every member who verifies the proof answers with an `rkey` on the pairwise
    channel: its own proof and the current state of its sending chain
    (`kid`, chain key, counter). The newcomer verifies the proof and answers
@@ -171,8 +197,8 @@ identified by a random 32-bit `kid`:
 
 ```
 ct  = ChaCha20-Poly1305(mk, nonce 0, pad({"text": ...}),
-                        aad = pack("QuietRoom v4 room message", room, sender kx, kid, n))
-sig = Ed25519(sender sk, pack("QuietRoom v4 room signature", room, kid, n, ct))
+                        aad = pack("QuietRoom v5 room message", room, sender kx, kid, n))
+sig = Ed25519(sender sk, pack("QuietRoom v5 room signature", room, kid, n, ct))
 ```
 
 Every member holds every other member's chain key, so the signature is what
@@ -197,14 +223,15 @@ read what a newcomer wrote in its first seconds; never anything older.
 
 ## Protocol messages
 
-See the message list in [`wire/msg.go`](../wire/msg.go). New or changed in
-protocol 4:
+See the message list in [`wire/msg.go`](../wire/msg.go). End-to-end
+encryption messages (protocol 4, with the changes of protocol 5):
 
 | Message | Fields | Notes |
 |---|---|---|
-| `hello` | `kx`, `sk` | session keys; required |
-| `peer` | `user`, `kx`, `sk` | server → client, members already online |
-| `joined` | `kx`, `sk`, `locked` | keys on joining the chat; `locked` on joining a password room |
+| `hello` | `kx`, `sk`, `ek` | session keys; required (`ek` since protocol 5) |
+| `peer` | `user`, `kx`, `sk`, `ek` | server → client, members already online |
+| `joined` | `kx`, `sk`, `ek`, `locked` | keys on joining the chat; `locked` on joining a password room |
+| `kem` | `to`, `ct` | protocol 5: ML-KEM-768 ciphertext opening a channel direction (1088 bytes); once per recipient |
 | `dm` | `to`, `n`, `ct` | no plain-text DMs; the sender gets a delivery notice without `ct` |
 | `chat` | `kid`, `n`, `ct`, `sig` | password rooms only; plain `text` elsewhere |
 | `join` | `vf` | replaces `password` |
@@ -212,5 +239,8 @@ protocol 4:
 | `rkey` | `to`, `n`, `ct` | pairwise-encrypted room key |
 | `file_offer` | `size`, `n`, `ct` | `size` = encrypted bytes; name and hash are inside `ct` |
 
-Protocol 3 clients and servers cannot talk to protocol 4 ones: the server
-refuses other versions in `hello`.
+Protocol 5 adds the ML-KEM-768 key (`ek`), the `kem` message and the hybrid
+key derivation, and changes every label from `v4` to `v5` (so safety
+numbers and room proofs also cover `ek`). Clients and servers of different
+protocol versions cannot talk to each other: the server refuses other
+versions in `hello`.

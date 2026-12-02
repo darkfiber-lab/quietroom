@@ -194,13 +194,15 @@ type Client struct {
 	username string
 	ipAddr   string
 	kx, sk   string // session public keys (base64), relayed to other members
+	ek       string // ML-KEM-768 session key (base64), relayed likewise
 
 	ctrl     chan []byte   // control frames, written first
 	bulk     chan []byte   // file data and file_end frames
 	done     chan struct{} // closed once when the member is gone
 	doneOnce sync.Once
 
-	rooms map[string]bool // guarded by Server.mu
+	rooms map[string]bool  // guarded by Server.mu
+	kemTo map[*Client]bool // members we relayed this member's kem message to; guarded by Server.mu
 
 	rateMu     sync.Mutex
 	tokens     float64
@@ -770,7 +772,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		reject(wire.CodeInvalidUsername, "Invalid username: "+wire.UsernameRules)
 		return
 	}
-	if _, err := e2e.ParsePublicKeys(hello.KX, hello.SK); err != nil {
+	if _, err := e2e.ParsePublicKeys(hello.KX, hello.SK, hello.EK); err != nil {
 		s.logSecurity("Invalid session keys from %s", s.peer(ipAddr))
 		reject(wire.CodeProtocol, "Invalid session keys")
 		return
@@ -782,6 +784,8 @@ func (s *Server) handleClient(conn net.Conn) {
 		ipAddr:     ipAddr,
 		kx:         hello.KX,
 		sk:         hello.SK,
+		ek:         hello.EK,
+		kemTo:      make(map[*Client]bool),
 		ctrl:       make(chan []byte, ctrlQueueLen),
 		bulk:       make(chan []byte, bulkQueueLen),
 		done:       make(chan struct{}),
@@ -803,10 +807,10 @@ func (s *Server) handleClient(conn net.Conn) {
 	// members can encrypt to each other right away.
 	for other := range s.clients {
 		if other != c {
-			s.to(c, wire.Msg{T: wire.TPeer, User: other.username, KX: other.kx, SK: other.sk})
+			s.to(c, wire.Msg{T: wire.TPeer, User: other.username, KX: other.kx, SK: other.sk, EK: other.ek})
 		}
 	}
-	s.broadcastAll(wire.Msg{T: wire.TJoined, User: username, KX: c.kx, SK: c.sk})
+	s.broadcastAll(wire.Msg{T: wire.TJoined, User: username, KX: c.kx, SK: c.sk, EK: c.ek})
 	s.mu.Unlock()
 	conn.SetDeadline(time.Time{})
 
@@ -849,6 +853,11 @@ func messageCost(t string) float64 {
 	switch t {
 	case wire.TFileAccept, wire.TFileCredit, wire.TFileEnd, wire.TFileCancel, wire.TFileDecline:
 		return 0
+	case wire.TKEM:
+		// Never dropped: a lost kem message would leave the channel unreadable
+		// for the whole session. handleKEM relays one per recipient, which
+		// bounds them by the number of members online.
+		return 0
 	case wire.TRoomKey:
 		// Members hand out room keys to each other when someone joins or
 		// leaves: one per member, so they must not exhaust the budget.
@@ -885,6 +894,8 @@ func (s *Server) dispatch(c *Client, m wire.Msg) {
 		s.handleRoomHello(c, m)
 	case wire.TRoomKey:
 		s.handleRoomKey(c, m)
+	case wire.TKEM:
+		s.handleKEM(c, m)
 	case wire.TRooms:
 		s.handleRooms(c)
 	case wire.TUsers:
@@ -920,6 +931,9 @@ func (s *Server) removeClient(c *Client) {
 	}
 	delete(s.clients, c)
 	delete(s.usernames, wire.UsernameKey(c.username))
+	for other := range s.clients {
+		delete(other.kemTo, c)
+	}
 	for name := range c.rooms {
 		if r := s.rooms[name]; r != nil {
 			delete(r.members, c)
@@ -1092,6 +1106,24 @@ func (s *Server) handleRoomKey(c *Client, m wire.Msg) {
 		return
 	}
 	target.send(encode(wire.Msg{T: wire.TRoomKey, From: c.username, N: m.N, CT: m.CT}))
+}
+
+// handleKEM relays the ML-KEM ciphertext that opens a member's pairwise
+// channel to another member. Each member sends one per recipient and
+// session; later ones are dropped, so they cannot be used to flood.
+func (s *Server) handleKEM(c *Client, m wire.Msg) {
+	if ct, err := e2e.Decode(m.CT, e2e.KEMLen); err != nil || len(ct) != e2e.KEMLen {
+		s.logSecurity("Invalid kem message from %s", s.member(c))
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	target := s.usernames[wire.UsernameKey(m.To)]
+	if target == nil || target == c || c.kemTo[target] {
+		return
+	}
+	c.kemTo[target] = true
+	target.send(encode(wire.Msg{T: wire.TKEM, From: c.username, CT: m.CT}))
 }
 
 func (s *Server) handleJoin(c *Client, m wire.Msg) {

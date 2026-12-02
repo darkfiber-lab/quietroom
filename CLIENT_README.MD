@@ -522,7 +522,7 @@ Newcomers to a room cannot read messages sent before they joined, and members wh
 
 **Problem**: `✗ the server speaks a different protocol version`
 
-**Solution**: QuietRoom 4 clients need a QuietRoom 4 server (and vice versa). Update the server or the client so both run 4.x.
+**Solution**: clients and server must speak the same protocol version (protocol 5 since QuietRoom 5; protocol 4 in 4.x). Update the server or the client so both run the same major version.
 
 ### Server closed the connection without answering
 

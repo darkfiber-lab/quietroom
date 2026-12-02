@@ -1,6 +1,6 @@
 # QuietRoom Connector
 
-A Python library for building automated clients on top of a QuietRoom server. Handles the full protocol stack (QuietRoom protocol 4: TLS 1.3 with the access key, framed and padded messages, end-to-end encryption, decoys and keepalives) and exposes a clean callback-based interface.
+A Python library for building automated clients on top of a QuietRoom server. Handles the full protocol stack (QuietRoom protocol 5: TLS 1.3 with the access key, framed and padded messages, end-to-end encryption, decoys and keepalives) and exposes a clean callback-based interface.
 
 The connector maintains a persistent connection for as long as it runs. The username it registers appears on the server from the moment `connect()` returns until `disconnect()` is called or the process exits.
 
@@ -14,7 +14,7 @@ The connector needs one package, `cryptography` (version 50.0.2 or later), for t
 pip install 'cryptography>=50.0.2'
 ```
 
-Python 3.11 or higher, and a QuietRoom 4 server. `quietroom_access.pem` must be copied from the server to the working directory. It is secret (it contains the access key) and is replaced every time the server restarts.
+Python 3.11 or higher, and a QuietRoom 5 server. `quietroom_access.pem` must be copied from the server to the working directory. It is secret (it contains the access key) and is replaced every time the server restarts.
 
 ---
 

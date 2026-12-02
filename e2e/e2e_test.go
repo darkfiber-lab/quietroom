@@ -16,6 +16,7 @@ package e2e
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +42,93 @@ func pairs(t *testing.T) (a, b *Pair, ida, idb *Identity) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	exchangeKEM(t, a, b)
 	return a, b, ida, idb
+}
+
+// exchangeKEM delivers each side's kem message to the other.
+func exchangeKEM(t *testing.T, a, b *Pair) {
+	t.Helper()
+	if err := b.AcceptKEM(a.TakeKEM()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AcceptKEM(b.TakeKEM()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPairKEMExchange(t *testing.T) {
+	ida, idb := mustID(t), mustID(t)
+	a, _ := ida.NewPair(idb.Public())
+	b, _ := idb.NewPair(ida.Public())
+
+	// Sending works at once; reading waits for the sender's ciphertext.
+	n, ct, err := a.Seal("dm", []byte("early"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Open("dm", n, ct); err == nil {
+		t.Fatal("message opened before the kem message")
+	}
+	kem := a.TakeKEM()
+	if len(kem) != KEMLen || a.TakeKEM() != nil {
+		t.Fatal("TakeKEM must hand out the ciphertext exactly once")
+	}
+	if b.AcceptKEM(kem[:KEMLen-1]) == nil {
+		t.Fatal("short ciphertext accepted")
+	}
+	if err := b.AcceptKEM(kem); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := b.Open("dm", n, ct); err != nil || string(got) != "early" {
+		t.Fatalf("message sealed before the kem message: %q %v", got, err)
+	}
+	// A second ciphertext (for example one a server made up) is refused and
+	// leaves the channel working.
+	fake, _ := mustID(t).NewPair(idb.Public())
+	if b.AcceptKEM(fake.TakeKEM()) == nil {
+		t.Fatal("second kem message accepted")
+	}
+	n, ct, _ = a.Seal("dm", []byte("later"))
+	if got, err := b.Open("dm", n, ct); err != nil || string(got) != "later" {
+		t.Fatalf("after a refused kem message: %q %v", got, err)
+	}
+}
+
+func TestPairNeedsBothSecrets(t *testing.T) {
+	// The server swaps alice's ML-KEM ciphertext for one it made itself to
+	// bob's key: the X25519 secret alone is not enough, nothing decrypts.
+	ida, idb := mustID(t), mustID(t)
+	a, _ := ida.NewPair(idb.Public())
+	b, _ := idb.NewPair(ida.Public())
+	a.TakeKEM()
+	byServer, _ := mustID(t).NewPair(idb.Public())
+	if err := b.AcceptKEM(byServer.TakeKEM()); err != nil {
+		t.Fatal(err)
+	}
+	n, ct, _ := a.Seal("dm", []byte("hi"))
+	if _, err := b.Open("dm", n, ct); err == nil {
+		t.Fatal("decrypted without the sender's ML-KEM secret")
+	}
+
+	// Someone who could break X25519 (and so knows its secret) still needs
+	// the ML-KEM secret: the chain is not derivable from X25519 alone.
+	c, _ := ida.NewPair(idb.Public())
+	kem := c.TakeKEM()
+	shared, _ := ida.kx.ECDH(mustPub(t, idb.Public().KX))
+	guess, _ := pairChain(shared, make([]byte, 32), ida.Public(), idb.Public(), kem)
+	if bytes.Equal(guess, c.send.ck[:]) {
+		t.Fatal("chain key does not depend on the ML-KEM secret")
+	}
+}
+
+func mustPub(t *testing.T, kx []byte) *ecdh.PublicKey {
+	t.Helper()
+	pk, err := ecdhPublic(kx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pk
 }
 
 func TestPairRoundTripBothDirections(t *testing.T) {
@@ -128,12 +215,19 @@ func TestPairMismatchedKeysFail(t *testing.T) {
 	ida, idb, server := mustID(t), mustID(t), mustID(t)
 	aliceToFake, _ := ida.NewPair(server.Public())
 	bobFromAlice, _ := idb.NewPair(ida.Public())
+	bobFromAlice.AcceptKEM(aliceToFake.TakeKEM())
 	n, ct, _ := aliceToFake.Seal("dm", []byte("hi"))
 	if _, err := bobFromAlice.Open("dm", n, ct); err == nil {
 		t.Fatal("decrypted across substituted keys")
 	}
 	if SafetyNumber("bob", server.Public()) == SafetyNumber("bob", idb.Public()) {
 		t.Fatal("substituted key has the same safety number")
+	}
+	// Swapping only the ML-KEM key also changes the number.
+	swapped := idb.Public()
+	swapped.EK = server.Public().EK
+	if SafetyNumber("bob", swapped) == SafetyNumber("bob", idb.Public()) {
+		t.Fatal("safety number ignores the ML-KEM key")
 	}
 }
 
@@ -172,19 +266,26 @@ func TestPadding(t *testing.T) {
 
 func TestParsePublicKeys(t *testing.T) {
 	id := mustID(t)
-	kx, sk := id.Public().Encode()
-	p, err := ParsePublicKeys(kx, sk)
+	kx, sk, ek := id.Public().Encode()
+	p, err := ParsePublicKeys(kx, sk, ek)
 	if err != nil || !p.Equal(id.Public()) {
 		t.Fatalf("round trip: %v", err)
 	}
-	for _, c := range [][2]string{{"", sk}, {kx, ""}, {"!!", sk}, {kx, Encode(make([]byte, 31))}, {Encode(make([]byte, 64)), sk}} {
-		if _, err := ParsePublicKeys(c[0], c[1]); err == nil {
-			t.Fatalf("accepted %q %q", c[0], c[1])
+	// An ML-KEM key whose coefficients are not reduced (all bits set) is not
+	// a valid FIPS 203 encoding.
+	unreduced := Encode(bytes.Repeat([]byte{0xff}, EKLen))
+	for _, c := range [][3]string{
+		{"", sk, ek}, {kx, "", ek}, {kx, sk, ""}, {"!!", sk, ek},
+		{kx, Encode(make([]byte, 31)), ek}, {Encode(make([]byte, 64)), sk, ek},
+		{kx, sk, Encode(make([]byte, EKLen-1))}, {kx, sk, Encode(make([]byte, EKLen+1))}, {kx, sk, unreduced},
+	} {
+		if _, err := ParsePublicKeys(c[0], c[1], c[2]); err == nil {
+			t.Fatalf("accepted %.20q %.20q %.20q", c[0], c[1], c[2])
 		}
 	}
 	// A low-order X25519 point yields an all-zero secret and is refused.
 	zero := Encode(make([]byte, 32))
-	if p, err := ParsePublicKeys(zero, sk); err == nil {
+	if p, err := ParsePublicKeys(zero, sk, ek); err == nil {
 		if _, err := id.NewPair(p); err == nil {
 			t.Fatal("low-order key accepted for a channel")
 		}
@@ -207,6 +308,11 @@ func TestRoomFlow(t *testing.T) {
 	}
 	if rs.CheckProof("alice", idb.Public(), proof) || rs.CheckProof("bob", ida.Public(), proof) {
 		t.Fatal("proof not bound to member")
+	}
+	otherEK := ida.Public()
+	otherEK.EK = idb.Public().EK
+	if rs.CheckProof("alice", otherEK, proof) {
+		t.Fatal("proof not bound to the ML-KEM key")
 	}
 	if DeriveRoom("#team", "wrong").CheckProof("alice", ida.Public(), proof) {
 		t.Fatal("proof checks with the wrong password")

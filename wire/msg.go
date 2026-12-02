@@ -86,6 +86,7 @@ const (
 	TPeer        = "peer"
 	TRoomHello   = "rhello"
 	TRoomKey     = "rkey"
+	TKEM         = "kem" // ML-KEM ciphertext opening a pairwise channel (protocol 5)
 )
 
 // Error codes (Msg.Code) the client may act on.
@@ -140,9 +141,10 @@ type Msg struct {
 	Bytes   int64  `json:"bytes,omitempty"`
 	Locked  bool   `json:"locked,omitempty"` // joined: an end-to-end encrypted room
 
-	// End-to-end encryption (protocol 4), all base64 except the counters.
+	// End-to-end encryption (protocol 5), all base64 except the counters.
 	KX    string `json:"kx,omitempty"`    // X25519 session key
 	SK    string `json:"sk,omitempty"`    // Ed25519 session key
+	EK    string `json:"ek,omitempty"`    // ML-KEM-768 session key
 	N     uint32 `json:"n,omitempty"`     // message counter
 	KID   uint32 `json:"kid,omitempty"`   // room sender key ID
 	CT    string `json:"ct,omitempty"`    // ciphertext

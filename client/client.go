@@ -12,7 +12,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-// Package client is the QuietRoom protocol 4 client used by the CLI and GUI.
+// Package client is the QuietRoom protocol 5 client used by the CLI and GUI.
 // It owns the connection, chat messages, end-to-end encryption and file
 // transfers (with flow control); the user interface only renders Events and
 // calls methods.
@@ -272,7 +272,7 @@ func Dial(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot create session keys: %w", err)
 	}
-	kx, sk := id.Public().Encode()
+	kx, sk, ek := id.Public().Encode()
 	tlsCfg := access.TLSConfig()
 	dialer := &net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}
 	conn, err := tls.DialWithDialer(dialer, "tcp", cfg.Addr, tlsCfg)
@@ -286,7 +286,7 @@ func Dial(cfg Config) (*Client, error) {
 	// Login: hello -> welcome | error. In TLS 1.3 a rejected access key
 	// surfaces on this first read.
 	conn.SetDeadline(time.Now().Add(cfg.DialTimeout))
-	hello, _ := wire.EncodeMsg(wire.Msg{T: wire.THello, V: wire.Version, User: user, KX: kx, SK: sk})
+	hello, _ := wire.EncodeMsg(wire.Msg{T: wire.THello, V: wire.Version, User: user, KX: kx, SK: sk, EK: ek})
 	if _, err := conn.Write(hello); err != nil {
 		conn.Close()
 		return nil, describe(err)
@@ -657,7 +657,9 @@ func (c *Client) handleMsg(m wire.Msg) {
 	case wire.TDM:
 		c.handleDM(m)
 	case wire.TPeer:
-		c.addPeer(m.User, m.KX, m.SK)
+		c.addPeer(m.User, m.KX, m.SK, m.EK)
+	case wire.TKEM:
+		c.handleKEM(m)
 	case wire.TRoomHello:
 		c.handleRoomHello(m)
 	case wire.TRoomKey:
@@ -666,7 +668,7 @@ func (c *Client) handleMsg(m wire.Msg) {
 		self := m.User == c.user
 		locked := m.Locked
 		if m.Room == "" && !self {
-			c.addPeer(m.User, m.KX, m.SK)
+			c.addPeer(m.User, m.KX, m.SK, m.EK)
 		}
 		if m.Room != "" && self {
 			var leave bool
