@@ -79,7 +79,7 @@ jobs:
           for target in FuzzRead FuzzDecodeMsg FuzzParseCommand FuzzReadClientHello; do
             go test ./wire/ -run=NONE -fuzz="^${target}\$" -fuzztime=60s
           done
-          for target in FuzzPairOpen FuzzRoomOpen FuzzParsePublicKeys FuzzFileOpen; do
+          for target in FuzzPairOpen FuzzRoomOpen FuzzParsePublicKeys FuzzAcceptKEM FuzzFileOpen; do
             go test ./e2e/ -run=NONE -fuzz="^${target}\$" -fuzztime=30s
           done
 

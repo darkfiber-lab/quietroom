@@ -162,7 +162,7 @@ func (c *Client) OfferFile(to, path string) (*Transfer, error) {
 		c.failOffer(o.ref, fmt.Sprintf("User '%s' is not online.", to))
 		return snap, nil
 	}
-	n, ct, err := p.pair.Seal(wire.TFileOffer, marshal(fileBody{Name: name, Size: o.size, SHA256: sum, Key: e2e.Encode(key)}))
+	n, ct, err := c.sealPair(p, wire.TFileOffer, marshal(fileBody{Name: name, Size: o.size, SHA256: sum, Key: e2e.Encode(key)}))
 	if err == nil {
 		err = c.send(wire.Msg{T: wire.TFileOffer, Ref: o.ref, To: p.name, Size: o.csize, N: n, CT: e2e.Encode(ct)})
 	}

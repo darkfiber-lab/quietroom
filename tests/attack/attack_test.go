@@ -15,6 +15,7 @@
 package attack
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -266,6 +267,9 @@ func TestMalformedFrames(t *testing.T) {
 		for _, m := range []wire.Msg{
 			{T: wire.THello, V: wire.Version, User: uniqueName("nokeys")},
 			{T: wire.THello, V: wire.Version, User: uniqueName("badkeys"), KX: "AAAA", SK: "AAAA"},
+			withEK(hello(newIdentity(), uniqueName("noek")), ""),
+			withEK(hello(newIdentity(), uniqueName("shortek")), e2e.Encode(make([]byte, e2e.EKLen-1))),
+			withEK(hello(newIdentity(), uniqueName("badek")), e2e.Encode(bytes.Repeat([]byte{0xff}, e2e.EKLen))),
 		} {
 			r := rawSession(t, s)
 			r.send(m)
@@ -478,6 +482,61 @@ func TestPasswordRoomWithoutPassword(t *testing.T) {
 	healthy(t, s)
 }
 
+func withEK(m wire.Msg, ek string) wire.Msg {
+	m.EK = ek
+	return m
+}
+
+// TestKEMRelay: the server relays a member's ML-KEM ciphertext once per
+// recipient and drops malformed or repeated ones, so a member (or anyone
+// pretending to be the first) cannot replace the key of a channel, and kem
+// messages, which are exempt from rate limiting, cannot be used to flood.
+func TestKEMRelay(t *testing.T) {
+	s := start(t, testserver.Config{})
+	bob := rawLogin(t, s, uniqueName("bob"))
+	mallory := rawLogin(t, s, uniqueName("mallory"))
+	bobKeys := mallory.waitFor("bob's keys", func(m wire.Msg) bool { return m.T == wire.TPeer && m.User == bob.name })
+	pub, err := e2e.ParsePublicKeys(bobKeys.KX, bobKeys.SK, bobKeys.EK)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mallory.send(wire.Msg{T: wire.TKEM, To: bob.name, CT: junkCT}) // wrong size: dropped
+	first := mallory.pairTo(bob.name, pub)
+	for i := 0; i < 50; i++ {
+		other, _ := newIdentity().NewPair(pub)
+		mallory.send(wire.Msg{T: wire.TKEM, To: bob.name, CT: e2e.Encode(other.TakeKEM())})
+	}
+	n, ct, _ := first.Seal(wire.TDM, []byte(`{"text":"after"}`))
+	mallory.send(wire.Msg{T: wire.TDM, To: bob.name, N: n, CT: e2e.Encode(ct)})
+
+	kems := 0
+	for {
+		m := bob.next(15 * time.Second)
+		if m.T == wire.TKEM {
+			kems++
+			if m.From != mallory.name {
+				t.Fatalf("kem relayed from %q", m.From)
+			}
+		}
+		if m.T == wire.TDM {
+			break
+		}
+	}
+	if kems != 1 {
+		t.Fatalf("bob received %d kem messages, want 1", kems)
+	}
+	// None of it counted against mallory's rate limit.
+	mallory.send(wire.Msg{T: wire.TUsers})
+	mallory.waitFor("user list", func(m wire.Msg) bool {
+		if m.T == wire.TError && m.Code == wire.CodeRateLimited {
+			t.Fatal("kem messages were rate limited")
+		}
+		return m.T == wire.TInfo && strings.HasPrefix(m.Text, "Online Users")
+	})
+	healthy(t, s)
+}
+
 // TestRoomHelloFlood: a member who repeats its proof of the password gets
 // each member's key once, not once per hello (no amplification).
 func TestRoomHelloFlood(t *testing.T) {
@@ -496,10 +555,7 @@ func TestRoomHelloFlood(t *testing.T) {
 	}
 	// Mallory's DM after the hellos: once alice shows it, she has handled
 	// every hello. Her DM back then arrives after any keys she sent.
-	pair, err := mallory.id.NewPair(alice.C.PublicKeys())
-	if err != nil {
-		t.Fatal(err)
-	}
+	pair := mallory.pairTo(alice.Name, alice.C.PublicKeys())
 	n, ct, _ := pair.Seal(wire.TDM, []byte(`{"text":"done"}`))
 	mallory.send(wire.Msg{T: wire.TDM, To: alice.Name, N: n, CT: e2e.Encode(ct)})
 	alice.Wait("mallory's dm", 15*time.Second, func(e client.Event) bool { return e.Kind == client.EvDM && e.Text == "done" })
@@ -558,10 +614,7 @@ func TestHashMismatchDiscarded(t *testing.T) {
 
 	// Mallory encrypts properly to bob, but announces a hash the data does
 	// not have.
-	pair, err := mallory.id.NewPair(bob.C.PublicKeys())
-	if err != nil {
-		t.Fatal(err)
-	}
+	pair := mallory.pairTo(bob.Name, bob.C.PublicKeys())
 	key, _ := e2e.NewFileKey()
 	body, _ := json.Marshal(map[string]any{"name": "setup.exe", "size": 1000, "sha256": sha, "key": e2e.Encode(key)})
 	n, ct, _ := pair.Seal(wire.TFileOffer, body)

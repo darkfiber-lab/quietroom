@@ -23,11 +23,13 @@ func FuzzPairOpen(f *testing.F) {
 	a, _ := NewIdentity()
 	b, _ := NewIdentity()
 	ab, _ := a.NewPair(b.Public())
+	kem := ab.TakeKEM()
 	n, ct, _ := ab.Seal("dm", []byte("seed"))
 	f.Add(n, ct, "dm")
 	f.Add(uint32(5000), []byte{}, "rkey")
 	f.Fuzz(func(t *testing.T, n uint32, ct []byte, kind string) {
 		ba, _ := b.NewPair(a.Public())
+		ba.AcceptKEM(kem)
 		if plain, err := ba.Open(kind, n, ct); err == nil && string(plain) != "seed" {
 			t.Fatalf("forged message accepted: %q", plain)
 		}
@@ -49,12 +51,24 @@ func FuzzRoomOpen(f *testing.F) {
 
 func FuzzParsePublicKeys(f *testing.F) {
 	id, _ := NewIdentity()
-	kx, sk := id.Public().Encode()
-	f.Add(kx, sk)
-	f.Fuzz(func(t *testing.T, kx, sk string) {
-		if p, err := ParsePublicKeys(kx, sk); err == nil {
+	kx, sk, ek := id.Public().Encode()
+	f.Add(kx, sk, ek)
+	f.Fuzz(func(t *testing.T, kx, sk, ek string) {
+		if p, err := ParsePublicKeys(kx, sk, ek); err == nil {
 			id.NewPair(p) // must not panic
 		}
+	})
+}
+
+func FuzzAcceptKEM(f *testing.F) {
+	a, _ := NewIdentity()
+	b, _ := NewIdentity()
+	ab, _ := a.NewPair(b.Public())
+	f.Add(ab.TakeKEM())
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, ct []byte) {
+		ba, _ := b.NewPair(a.Public())
+		ba.AcceptKEM(ct) // must not panic
 	})
 }
 

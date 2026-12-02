@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+Protocol 5: not compatible with 4.x servers and clients. Update the server and every client (CLI, GUI, Python connector) together.
+
+### Added
+- **Post-quantum end-to-end encryption** — direct messages, files and password rooms are now keyed by a hybrid of X25519 and ML-KEM-768 (FIPS 203). Recorded traffic stays private unless both are broken, so messages are also protected against being decrypted later by a quantum computer. Safety numbers and password-room proofs also cover the new key. Connections between clients and the server already used post-quantum TLS (X25519MLKEM768). See docs/E2E_DESIGN.md.
+
+### Changed
+- **Protocol 5** — `hello`, `peer` and `joined` carry an ML-KEM-768 key (`ek`); a new `kem` message carries the ML-KEM ciphertext that opens each direction of a pairwise channel. The server relays one per sender and recipient. Safety numbers are computed over the new key too, so they differ from 4.x for the same session. Servers refuse protocol 4 clients, and the other way round.
+
+---
+
 ## [4.1.1] - 2026-11-28
 
 Compatible with 4.x servers and clients (protocol 4). Update clients to benefit; the server is unchanged.

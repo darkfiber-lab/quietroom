@@ -132,8 +132,8 @@ func newIdentity() *e2e.Identity {
 
 // hello is a well-formed login with session keys.
 func hello(id *e2e.Identity, name string) wire.Msg {
-	kx, sk := id.Public().Encode()
-	return wire.Msg{T: wire.THello, V: wire.Version, User: name, KX: kx, SK: sk}
+	kx, sk, ek := id.Public().Encode()
+	return wire.Msg{T: wire.THello, V: wire.Version, User: name, KX: kx, SK: sk, EK: ek}
 }
 
 // rawSession opens a TLS session with the valid access key, without login.
@@ -159,6 +159,18 @@ func rawLogin(t *testing.T, s *testserver.Server, name string) *raw {
 		t.Fatalf("login %s: got %+v", name, m)
 	}
 	return r
+}
+
+// pairTo opens a pairwise channel to another member, as a genuine client
+// does: our ML-KEM ciphertext goes out ahead of the first message.
+func (r *raw) pairTo(to string, pub e2e.PublicKeys) *e2e.Pair {
+	r.t.Helper()
+	pair, err := r.id.NewPair(pub)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.send(wire.Msg{T: wire.TKEM, To: to, CT: e2e.Encode(pair.TakeKEM())})
+	return pair
 }
 
 func mustMsg(m wire.Msg) []byte {

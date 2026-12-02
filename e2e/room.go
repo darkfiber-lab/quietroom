@@ -61,7 +61,7 @@ func DeriveRoom(room, password string) RoomSecret {
 // Proof shows other members that the holder of these session keys knows the
 // room password. It binds the room, the member's name and both session keys.
 func (r RoomSecret) Proof(user string, pub PublicKeys) []byte {
-	return hmacSHA256(r.auth, pack([]byte(labelProof), []byte(r.room), []byte(strings.ToLower(user)), pub.KX, pub.SK))
+	return hmacSHA256(r.auth, pack([]byte(labelProof), []byte(r.room), []byte(strings.ToLower(user)), pub.KX, pub.SK, pub.EK))
 }
 
 // CheckProof verifies another member's proof.

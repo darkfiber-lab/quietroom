@@ -73,7 +73,7 @@ You should see:
 ✓ Access file saved to: quietroom_access.pem
 ⚠ COPY quietroom_access.pem to client machines before connecting — it is SECRET, anyone holding it can join!
 ⚠ Restarting the server invalidates the previous access file.
-✓ QuietRoom server (protocol 4) listening on port 37842 (TLS 1.3, access key required, silent to strangers)
+✓ QuietRoom server (protocol 5) listening on port 37842 (TLS 1.3, access key required, silent to strangers)
 ✓ Logging to: chat_server.log
 ✓ Security logging to: security.log
 ✓ Metadata logging off: logs contain no participant information
@@ -237,7 +237,7 @@ By default (`log_metadata: false`) the logs contain no information about partici
 ### Security Log (`security.log`), default
 
 ```
-[SECURITY] 2026/11/22 15:30:45 Server started (protocol 4)
+[SECURITY] 2026/11/22 15:30:45 Server started (protocol 5)
 [SECURITY] 2026/11/22 15:31:02 Rejected connection from 203.0.113.7:51544: no gate token
 [SECURITY] 2026/11/22 15:31:40 Rejected connection from 198.51.100.4:40212: no TLS ClientHello: not a TLS ClientHello
 [SECURITY] 2026/11/22 15:32:00 Refused 12 connection(s) over connection limits in the last minute
@@ -377,7 +377,7 @@ netstat -tulpn | grep 37842
 1. `no gate token` / `no TLS ClientHello` is almost always an internet scanner; nothing was revealed to it
 2. `invalid or expired gate token` means a client with an old access file (a server restart replaces it) or a clock more than 5 minutes off; `replayed gate token` means someone re-sent a captured connection attempt
 3. `access key not recognised` / `client didn't provide a certificate` means a client passed the gate but presented a wrong access key
-4. `No valid hello` usually means an outdated client: QuietRoom 4 servers need QuietRoom 4 clients
+4. `No valid hello` usually means an outdated client: servers and clients must speak the same protocol (QuietRoom 5 servers need QuietRoom 5 clients)
 
 ## Security Best Practices
 

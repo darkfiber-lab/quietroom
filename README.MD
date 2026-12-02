@@ -83,7 +83,7 @@ For detailed setup instructions, configuration options, and troubleshooting:
 
 Direct messages, file transfers and password rooms are end-to-end encrypted: the server relays them without being able to read them.
 
-- **Direct messages and files** - Encrypted between the two members with keys created for each connection (X25519, ChaCha20-Poly1305), with forward secrecy within the session. `/verify <user>` (in the GUI, the 🔒 Verify button of the DM) shows safety numbers to compare with the other member: if they match, nobody, not even the server, is in between
+- **Direct messages and files** - Encrypted between the two members with keys created for each connection (X25519 + ML-KEM-768, a hybrid that also protects recorded messages against future quantum computers; ChaCha20-Poly1305), with forward secrecy within the session. `/verify <user>` (in the GUI, the 🔒 Verify button of the DM) shows safety numbers to compare with the other member: if they match, nobody, not even the server, is in between
 - **Password rooms** - The password never leaves your computer. It is turned into keys with Argon2id; only members who know it get the room keys (the server cannot join as a reader), and keys change whenever someone leaves
 - **Lobby and open rooms** - Not end-to-end encrypted: they are open to everyone with the access file, and the server relays them in the clear (inside TLS)
 
@@ -216,6 +216,6 @@ commercial license. Contact the author for details.
 ## Acknowledgments
 
 Built with:
-- Go standard library (crypto/tls, TLS 1.3; X25519, Ed25519, HKDF)
+- Go standard library (crypto/tls, TLS 1.3; X25519, ML-KEM-768, Ed25519, HKDF)
 - golang.org/x/crypto (ChaCha20-Poly1305 and Argon2id for end-to-end encryption)
 - golang.org/x/term (CLI terminal input)

@@ -12,19 +12,20 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-// Package e2e implements QuietRoom's end-to-end encryption (protocol 4):
+// Package e2e implements QuietRoom's end-to-end encryption (protocol 5):
 // direct messages, file transfers and password rooms are encrypted between
 // clients, so the server relays data it cannot read. See docs/E2E_DESIGN.md.
 //
 // Every key is created per connection and kept in memory only. The package
-// uses standard primitives only: X25519, Ed25519, HKDF-SHA256, HMAC-SHA256,
-// SHA-512, ChaCha20-Poly1305 and Argon2id.
+// uses standard primitives only: X25519, ML-KEM-768, Ed25519, HKDF-SHA256,
+// HMAC-SHA256, SHA-512, ChaCha20-Poly1305 and Argon2id.
 package e2e
 
 import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -35,21 +36,28 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// KeyLen is the length of every public key and symmetric key.
+// KeyLen is the length of the X25519 and Ed25519 public keys and of every
+// symmetric key.
 const KeyLen = 32
+
+// ML-KEM-768 sizes: the encapsulation (public) key and a ciphertext.
+const (
+	EKLen  = mlkem.EncapsulationKeySize768
+	KEMLen = mlkem.CiphertextSize768
+)
 
 // Domain-separation labels. Changing any of them changes the protocol.
 const (
-	labelPair     = "QuietRoom v4 pair"
-	labelPairAAD  = "QuietRoom v4 pair message"
-	labelRoomSalt = "QuietRoom v4 room salt"
-	labelRoomVf   = "QuietRoom v4 room verifier"
-	labelRoomAuth = "QuietRoom v4 room auth"
-	labelProof    = "QuietRoom v4 room member"
-	labelRoomAAD  = "QuietRoom v4 room message"
-	labelRoomSig  = "QuietRoom v4 room signature"
-	labelFile     = "QuietRoom v4 file"
-	labelSafety   = "QuietRoom v4 safety number"
+	labelPair     = "QuietRoom v5 pair"
+	labelPairAAD  = "QuietRoom v5 pair message"
+	labelRoomSalt = "QuietRoom v5 room salt"
+	labelRoomVf   = "QuietRoom v5 room verifier"
+	labelRoomAuth = "QuietRoom v5 room auth"
+	labelProof    = "QuietRoom v5 room member"
+	labelRoomAAD  = "QuietRoom v5 room message"
+	labelRoomSig  = "QuietRoom v5 room signature"
+	labelFile     = "QuietRoom v5 file"
+	labelSafety   = "QuietRoom v5 safety number"
 )
 
 var (
@@ -113,33 +121,40 @@ func hmacSHA256(key []byte, data ...[]byte) []byte {
 type PublicKeys struct {
 	KX []byte // X25519, for key agreement
 	SK []byte // Ed25519, for signing room messages
+	EK []byte // ML-KEM-768 encapsulation key, for key agreement with X25519
 }
 
 // Encode returns the keys as control-message fields.
-func (p PublicKeys) Encode() (kx, sk string) { return Encode(p.KX), Encode(p.SK) }
+func (p PublicKeys) Encode() (kx, sk, ek string) { return Encode(p.KX), Encode(p.SK), Encode(p.EK) }
 
 // Equal reports whether two key sets are the same.
 func (p PublicKeys) Equal(o PublicKeys) bool {
-	return hmac.Equal(p.KX, o.KX) && hmac.Equal(p.SK, o.SK)
+	return hmac.Equal(p.KX, o.KX) && hmac.Equal(p.SK, o.SK) && hmac.Equal(p.EK, o.EK)
 }
 
 // ParsePublicKeys decodes and checks keys from control-message fields.
-func ParsePublicKeys(kx, sk string) (PublicKeys, error) {
+func ParsePublicKeys(kx, sk, ek string) (PublicKeys, error) {
 	k, err1 := Decode(kx, KeyLen)
 	s, err2 := Decode(sk, KeyLen)
-	if err1 != nil || err2 != nil || len(k) != KeyLen || len(s) != ed25519.PublicKeySize {
+	e, err3 := Decode(ek, EKLen)
+	if err1 != nil || err2 != nil || err3 != nil || len(k) != KeyLen || len(s) != ed25519.PublicKeySize || len(e) != EKLen {
 		return PublicKeys{}, ErrKey
 	}
 	if _, err := ecdh.X25519().NewPublicKey(k); err != nil {
 		return PublicKeys{}, ErrKey
 	}
-	return PublicKeys{KX: k, SK: s}, nil
+	// Checks the encoding as FIPS 203 requires (every coefficient below q).
+	if _, err := mlkem.NewEncapsulationKey768(e); err != nil {
+		return PublicKeys{}, ErrKey
+	}
+	return PublicKeys{KX: k, SK: s, EK: e}, nil
 }
 
 // Identity is this connection's key pair. It lives for one connection.
 type Identity struct {
 	kx  *ecdh.PrivateKey
 	sk  ed25519.PrivateKey
+	dk  *mlkem.DecapsulationKey768
 	pub PublicKeys
 }
 
@@ -153,7 +168,13 @@ func NewIdentity() (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Identity{kx: kx, sk: sk, pub: PublicKeys{KX: kx.PublicKey().Bytes(), SK: spub}}, nil
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, err
+	}
+	return &Identity{kx: kx, sk: sk, dk: dk, pub: PublicKeys{
+		KX: kx.PublicKey().Bytes(), SK: spub, EK: dk.EncapsulationKey().Bytes(),
+	}}, nil
 }
 
 // Public returns the session public keys.
