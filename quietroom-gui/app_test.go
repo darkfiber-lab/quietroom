@@ -286,6 +286,11 @@ func TestGUIBackend(t *testing.T) {
 	alice.C.OfferFile("gui", p)
 	req = rec.wait("file_request", nil)
 	withdrawn := fmt.Sprint(req.data["transferID"])
+	// The offer can reach the GUI before alice's client has the server's
+	// confirmation with the ID: wait for it before cancelling.
+	alice.Wait("offer registered", wait, func(e client.Event) bool {
+		return e.Kind == client.EvFileOffered && e.Transfer != nil && e.Transfer.ID == withdrawn
+	})
 	if err := alice.C.CancelFile(withdrawn); err != nil {
 		t.Fatal(err)
 	}
