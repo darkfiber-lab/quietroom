@@ -58,8 +58,8 @@ Why these parameter sets:
   or 1344. 1344 would add about 40% to every key and ciphertext for a margin we
   do not need.
 - **The SHAKE variant** rather than AES: identical security. It runs well in
-  pure Go on every platform we build for (arm, gomobile), without depending on
-  AES hardware.
+  pure Go on every platform we build for (including arm), without depending
+  on AES hardware.
 - **ML-DSA-65** is category 3, matching the rest.
 
 Sizes (raw bytes):
@@ -174,7 +174,7 @@ Both now cover `fk` and `qk` through `K`.
 
 ## 8. Libraries
 
-| | Go (server, CLI, GUI, mobile via gomobile) | Python connector |
+| | Go (server, CLI, GUI) | Python connector |
 |---|---|---|
 | ML-KEM-768 | `crypto/mlkem` (std) | `cryptography` ≥ 50 |
 | ML-DSA-65 | `github.com/cloudflare/circl/sign/mldsa/mldsa65`; not in the Go std lib (Go 1.26) | `cryptography` ≥ 50 (`MLDSA65PrivateKey`, supports `context`), checked locally |
@@ -189,7 +189,7 @@ Both now cover `fk` and `qk` through `K`.
    It must pass the official FrodoKEM known-answer tests (KATs) and a
    cross-check against liboqs in CI before anything else is built on it.
 2. **Use liboqs through cgo.** Rejected: it breaks the pure-Go cross-compiled
-   release builds (9 CLI targets) and complicates gomobile.
+   release builds (9 CLI targets).
 3. **Use FrodoKEM-640 from circl as is.** Simplest, but category 1. This is the
    fallback if the port proves troublesome.
 
@@ -222,16 +222,14 @@ Both now cover `fk` and `qk` through `K`.
   refused if either signature is missing, wrong, or from another member's key.
 - **Server attack tests:** bad `fk` / `qk` lengths in `hello`; oversized or
   repeated `kem` messages; `chat` without `qsig`.
-- **Interop:** Go ↔ Python integration tests (as today), plus Android and iOS
-  against the 6.0 server before release.
-- **Performance:** check joining with 100 members online on a phone, and room
+- **Interop:** Go ↔ Python integration tests (as today).
+- **Performance:** check joining with 100 members online on a low-end device, and room
   chat throughput with the larger frames.
 
 ## 11. Rollout
 
 - Protocol `Version = 6`; all labels `v5` → `v6`; release 6.0.0.
-- **Update together:** server, CLI, GUI, connector, Android and iOS (kept
-  local, as now). Testers on 5.x are cut off until they update, as with 5.0.
+- **Update together:** server, CLI, GUI and connector. Testers on 5.x are cut off until they update, as with 5.0.
 - **Docs:** `E2E_DESIGN.md` is rewritten for protocol 6 and this note is
   removed, or kept as history.
 
