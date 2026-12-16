@@ -59,12 +59,12 @@ jobs:
 
       - name: Vet
         run: |
-          go vet ./wire/ ./e2e/ ./client/ ./lineedit/... ./tests/...
+          go vet ./wire/ ./e2e/... ./client/ ./lineedit/... ./tests/...
           go vet quietroom_server.go
           go vet quietroom_client.go
 
       - name: Unit tests
-        run: go test -race -count=1 ./wire/ ./e2e/ ./client/ ./lineedit/...
+        run: go test -race -count=1 ./wire/ ./e2e/... ./client/ ./lineedit/...
 
       - name: Linux desktop notifications (GUI, against a private D-Bus)
         working-directory: quietroom-gui
@@ -105,6 +105,22 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --require-hashes -r tests/integration/testdata/requirements.txt
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      # The connector does FrodoKEM-976 through the liboqs shared library.
+      # Built from the release tarball, hash-pinned; only FrodoKEM is needed.
+      - name: Build liboqs 0.16.0 (FrodoKEM only, hash-pinned)
+        env:
+          LIBOQS_SHA256: 162d5b510518ee5f285f82fa1f16402a885176e818bf1b1a4c3c91c9a2f01eae
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o liboqs.tar.gz https://github.com/open-quantum-safe/liboqs/archive/refs/tags/0.16.0.tar.gz
+          echo "$LIBOQS_SHA256  liboqs.tar.gz" | sha256sum -c -
+          mkdir liboqs-src && tar xzf liboqs.tar.gz -C liboqs-src --strip-components=1
+          cmake -S liboqs-src -B liboqs-build -DBUILD_SHARED_LIBS=ON -DOQS_BUILD_ONLY_LIB=ON \
+            -DOQS_MINIMAL_BUILD="KEM_frodokem_976_shake" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/liboqs"
+          cmake --build liboqs-build --parallel
+          cmake --install liboqs-build
+          echo "QUIETROOM_LIBOQS=$RUNNER_TEMP/liboqs/lib/liboqs.so" >> "$GITHUB_ENV"
 
       - name: Run integration tests (race-enabled server and client)
         run: go test -race -count=1 -timeout 15m -v ./tests/integration/

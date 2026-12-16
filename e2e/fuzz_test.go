@@ -23,13 +23,13 @@ func FuzzPairOpen(f *testing.F) {
 	a, _ := NewIdentity()
 	b, _ := NewIdentity()
 	ab, _ := a.NewPair(b.Public())
-	kem := ab.TakeKEM()
+	kem, _ := ab.TakeKEM()
 	n, ct, _ := ab.Seal("dm", []byte("seed"))
 	f.Add(n, ct, "dm")
 	f.Add(uint32(5000), []byte{}, "rkey")
 	f.Fuzz(func(t *testing.T, n uint32, ct []byte, kind string) {
 		ba, _ := b.NewPair(a.Public())
-		ba.AcceptKEM(kem)
+		ba.AcceptKEM(*kem)
 		if plain, err := ba.Open(kind, n, ct); err == nil && string(plain) != "seed" {
 			t.Fatalf("forged message accepted: %q", plain)
 		}
@@ -39,22 +39,23 @@ func FuzzPairOpen(f *testing.F) {
 func FuzzRoomOpen(f *testing.F) {
 	id, _ := NewIdentity()
 	s, _ := NewSender("#r")
-	kid, n, ct, sig, _ := s.Seal(id, []byte("seed"))
-	f.Add(kid, n, ct, sig)
-	f.Fuzz(func(t *testing.T, kid, n uint32, ct, sig []byte) {
+	m, _ := s.Seal(id, []byte("seed"))
+	f.Add(m.KID, m.N, m.CT, m.Sig, m.QSig)
+	f.Fuzz(func(t *testing.T, kid, n uint32, ct, sig, qsig []byte) {
+		msg := RoomMessage{KID: kid, N: n, CT: ct, Sig: sig, QSig: qsig}
 		r, _ := NewReceiver("#r", id.Public(), SenderKey{KID: s.kid, CK: make([]byte, KeyLen)})
-		r.Open(kid, n, ct, sig) // must not panic
+		r.Open(msg) // must not panic
 		r2, _ := NewReceiver("#r", id.Public(), SenderKey{KID: kid, CK: make([]byte, KeyLen), N: n})
-		r2.Open(kid, n, ct, sig)
+		r2.Open(msg)
 	})
 }
 
 func FuzzParsePublicKeys(f *testing.F) {
 	id, _ := NewIdentity()
-	kx, sk, ek := id.Public().Encode()
-	f.Add(kx, sk, ek)
-	f.Fuzz(func(t *testing.T, kx, sk, ek string) {
-		if p, err := ParsePublicKeys(kx, sk, ek); err == nil {
+	e := id.Public().Encode()
+	f.Add(e.KX, e.SK, e.EK, e.FK, e.QK)
+	f.Fuzz(func(t *testing.T, kx, sk, ek, fk, qk string) {
+		if p, err := ParsePublicKeys(EncodedKeys{KX: kx, SK: sk, EK: ek, FK: fk, QK: qk}); err == nil {
 			id.NewPair(p) // must not panic
 		}
 	})
@@ -64,11 +65,12 @@ func FuzzAcceptKEM(f *testing.F) {
 	a, _ := NewIdentity()
 	b, _ := NewIdentity()
 	ab, _ := a.NewPair(b.Public())
-	f.Add(ab.TakeKEM())
-	f.Add([]byte{})
-	f.Fuzz(func(t *testing.T, ct []byte) {
+	kem, _ := ab.TakeKEM()
+	f.Add(kem.ML, kem.Frodo)
+	f.Add([]byte{}, []byte{})
+	f.Fuzz(func(t *testing.T, ml, frodo []byte) {
 		ba, _ := b.NewPair(a.Public())
-		ba.AcceptKEM(ct) // must not panic
+		ba.AcceptKEM(KEM{ML: ml, Frodo: frodo}) // must not panic
 	})
 }
 

@@ -195,6 +195,8 @@ type Client struct {
 	ipAddr   string
 	kx, sk   string // session public keys (base64), relayed to other members
 	ek       string // ML-KEM-768 session key (base64), relayed likewise
+	fk       string // FrodoKEM-976 session key (base64), relayed likewise
+	qk       string // ML-DSA-65 session key (base64), relayed likewise
 
 	ctrl     chan []byte   // control frames, written first
 	bulk     chan []byte   // file data and file_end frames
@@ -772,7 +774,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		reject(wire.CodeInvalidUsername, "Invalid username: "+wire.UsernameRules)
 		return
 	}
-	if _, err := e2e.ParsePublicKeys(hello.KX, hello.SK, hello.EK); err != nil {
+	if _, err := e2e.ParsePublicKeys(e2e.EncodedKeys{KX: hello.KX, SK: hello.SK, EK: hello.EK, FK: hello.FK, QK: hello.QK}); err != nil {
 		s.logSecurity("Invalid session keys from %s", s.peer(ipAddr))
 		reject(wire.CodeProtocol, "Invalid session keys")
 		return
@@ -785,6 +787,8 @@ func (s *Server) handleClient(conn net.Conn) {
 		kx:         hello.KX,
 		sk:         hello.SK,
 		ek:         hello.EK,
+		fk:         hello.FK,
+		qk:         hello.QK,
 		kemTo:      make(map[*Client]bool),
 		ctrl:       make(chan []byte, ctrlQueueLen),
 		bulk:       make(chan []byte, bulkQueueLen),
@@ -807,10 +811,10 @@ func (s *Server) handleClient(conn net.Conn) {
 	// members can encrypt to each other right away.
 	for other := range s.clients {
 		if other != c {
-			s.to(c, wire.Msg{T: wire.TPeer, User: other.username, KX: other.kx, SK: other.sk, EK: other.ek})
+			s.to(c, wire.Msg{T: wire.TPeer, User: other.username, KX: other.kx, SK: other.sk, EK: other.ek, FK: other.fk, QK: other.qk})
 		}
 	}
-	s.broadcastAll(wire.Msg{T: wire.TJoined, User: username, KX: c.kx, SK: c.sk, EK: c.ek})
+	s.broadcastAll(wire.Msg{T: wire.TJoined, User: username, KX: c.kx, SK: c.sk, EK: c.ek, FK: c.fk, QK: c.qk})
 	s.mu.Unlock()
 	conn.SetDeadline(time.Time{})
 
@@ -1012,12 +1016,13 @@ func (s *Server) handleChat(c *Client, m wire.Msg) {
 		}
 	}
 	if r != nil && r.locked() {
-		// End-to-end encrypted: relay as is. Members check the signature.
-		if !validCipher(m.CT) || m.Sig == "" || len(m.Sig) > wire.MaxSigField || m.Text != "" {
+		// End-to-end encrypted: relay as is. Members check the signatures.
+		if !validCipher(m.CT) || m.Sig == "" || len(m.Sig) > wire.MaxSigField ||
+			m.QSig == "" || len(m.QSig) > wire.MaxQSigField || m.Text != "" {
 			s.fail(c, "Invalid encrypted message")
 			return
 		}
-		s.broadcastRoom(r, wire.Msg{T: wire.TChat, From: c.username, Room: m.Room, KID: m.KID, N: m.N, CT: m.CT, Sig: m.Sig, Time: now()})
+		s.broadcastRoom(r, wire.Msg{T: wire.TChat, From: c.username, Room: m.Room, KID: m.KID, N: m.N, CT: m.CT, Sig: m.Sig, QSig: m.QSig, Time: now()})
 		return
 	}
 	if m.CT != "" {
@@ -1108,11 +1113,14 @@ func (s *Server) handleRoomKey(c *Client, m wire.Msg) {
 	target.send(encode(wire.Msg{T: wire.TRoomKey, From: c.username, N: m.N, CT: m.CT}))
 }
 
-// handleKEM relays the ML-KEM ciphertext that opens a member's pairwise
-// channel to another member. Each member sends one per recipient and
-// session; later ones are dropped, so they cannot be used to flood.
+// handleKEM relays the ML-KEM and FrodoKEM ciphertexts that open a
+// member's pairwise channel to another member. Each member sends one per
+// recipient and session; later ones are dropped, so they cannot be used to
+// flood.
 func (s *Server) handleKEM(c *Client, m wire.Msg) {
-	if ct, err := e2e.Decode(m.CT, e2e.KEMLen); err != nil || len(ct) != e2e.KEMLen {
+	ct, err1 := e2e.Decode(m.CT, e2e.KEMLen)
+	fct, err2 := e2e.Decode(m.FCT, e2e.FKEMLen)
+	if err1 != nil || err2 != nil || len(ct) != e2e.KEMLen || len(fct) != e2e.FKEMLen {
 		s.logSecurity("Invalid kem message from %s", s.member(c))
 		return
 	}
@@ -1123,7 +1131,7 @@ func (s *Server) handleKEM(c *Client, m wire.Msg) {
 		return
 	}
 	c.kemTo[target] = true
-	target.send(encode(wire.Msg{T: wire.TKEM, From: c.username, CT: m.CT}))
+	target.send(encode(wire.Msg{T: wire.TKEM, From: c.username, CT: m.CT, FCT: m.FCT}))
 }
 
 func (s *Server) handleJoin(c *Client, m wire.Msg) {

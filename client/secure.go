@@ -138,11 +138,16 @@ func cleanIncoming(t string) (string, bool) {
 
 // ── Peers ───────────────────────────────────────────────────────────
 
-func (c *Client) addPeer(name, kx, sk, ek string) {
+// msgKeys returns the session keys a peer or joined message carries.
+func msgKeys(m wire.Msg) e2e.EncodedKeys {
+	return e2e.EncodedKeys{KX: m.KX, SK: m.SK, EK: m.EK, FK: m.FK, QK: m.QK}
+}
+
+func (c *Client) addPeer(name string, keys e2e.EncodedKeys) {
 	if !wire.ValidUsername(name) || strings.EqualFold(name, c.user) {
 		return
 	}
-	pub, err := e2e.ParsePublicKeys(kx, sk, ek)
+	pub, err := e2e.ParsePublicKeys(keys)
 	if err != nil {
 		return
 	}
@@ -282,11 +287,15 @@ func (c *Client) handleDM(m wire.Msg) {
 }
 
 // sealPair encrypts a pairwise message to a member, first sending our
-// ML-KEM ciphertext if this is the first message on the channel (the
-// server relays it ahead of the message). Caller holds smu.
+// ML-KEM and FrodoKEM ciphertexts if this is the first message on the
+// channel (the server relays them ahead of the message). Caller holds smu.
 func (c *Client) sealPair(p *peer, kind string, plain []byte) (uint32, []byte, error) {
-	if kem := p.pair.TakeKEM(); kem != nil {
-		if err := c.send(wire.Msg{T: wire.TKEM, To: p.name, CT: e2e.Encode(kem)}); err != nil {
+	kem, err := p.pair.TakeKEM()
+	if err != nil {
+		return 0, nil, err
+	}
+	if kem != nil {
+		if err := c.send(wire.Msg{T: wire.TKEM, To: p.name, CT: e2e.Encode(kem.ML), FCT: e2e.Encode(kem.Frodo)}); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -295,15 +304,16 @@ func (c *Client) sealPair(p *peer, kind string, plain []byte) (uint32, []byte, e
 
 // handleKEM starts the receiving side of the channel with a member.
 func (c *Client) handleKEM(m wire.Msg) {
-	ct, err := e2e.Decode(m.CT, e2e.KEMLen)
-	if err != nil {
+	ct, err1 := e2e.Decode(m.CT, e2e.KEMLen)
+	fct, err2 := e2e.Decode(m.FCT, e2e.FKEMLen)
+	if err1 != nil || err2 != nil {
 		return
 	}
 	c.smu.Lock()
 	p := c.peerFor(m.From)
 	c.smu.Unlock()
 	if p != nil {
-		p.pair.AcceptKEM(ct) // a second or broken one is refused; the channel stays as it was
+		p.pair.AcceptKEM(e2e.KEM{ML: ct, Frodo: fct}) // a second or broken one is refused; the channel stays as it was
 	}
 }
 
@@ -520,12 +530,13 @@ func (c *Client) handleRoomKey(m wire.Msg) {
 
 // sendSecureChat encrypts a message to a password room. Caller holds smu.
 func (c *Client) sendSecureChat(r *secureRoom, text string) error {
-	kid, n, ct, sig, err := r.sender.Seal(c.sec.id, marshal(textBody{Text: text}))
+	sm, err := r.sender.Seal(c.sec.id, marshal(textBody{Text: text}))
 	if err != nil {
 		return err
 	}
-	c.sec.remember(sentKey{scope: r.name, kid: kid, n: n}, text)
-	return c.send(wire.Msg{T: wire.TChat, Room: r.name, KID: kid, N: n, CT: e2e.Encode(ct), Sig: e2e.Encode(sig)})
+	c.sec.remember(sentKey{scope: r.name, kid: sm.KID, n: sm.N}, text)
+	return c.send(wire.Msg{T: wire.TChat, Room: r.name, KID: sm.KID, N: sm.N,
+		CT: e2e.Encode(sm.CT), Sig: e2e.Encode(sm.Sig), QSig: e2e.Encode(sm.QSig)})
 }
 
 // handleSecureChat decrypts a password-room message, or keeps it until the
@@ -542,7 +553,8 @@ func (c *Client) handleSecureChat(m wire.Msg) {
 	}
 	ct, err1 := e2e.Decode(m.CT, wire.MaxCipherText)
 	sig, err2 := e2e.Decode(m.Sig, 64)
-	if err1 != nil || err2 != nil {
+	qsig, err3 := e2e.Decode(m.QSig, e2e.QSigLen)
+	if err1 != nil || err2 != nil || err3 != nil {
 		return
 	}
 	c.smu.Lock()
@@ -562,7 +574,7 @@ func (c *Client) handleSecureChat(m wire.Msg) {
 		c.smu.Unlock()
 		return
 	}
-	plain, err := mb.recv.Open(m.KID, m.N, ct, sig)
+	plain, err := mb.recv.Open(e2e.RoomMessage{KID: m.KID, N: m.N, CT: ct, Sig: sig, QSig: qsig})
 	c.smu.Unlock()
 	if err != nil {
 		c.emit(Event{Kind: EvError, Text: fmt.Sprintf("A message from %s in %s could not be verified and was dropped.", m.From, m.Room)})

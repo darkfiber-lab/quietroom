@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 quietroom_connector.py
 
-A persistent connection client for QuietRoom (protocol 5). Handles TLS 1.3
+A persistent connection client for QuietRoom (protocol 6). Handles TLS 1.3
 with the access key, the framed message protocol, end-to-end encryption and
 keepalives, and exposes a callback-based interface for building bots, bridges
 and other automated clients. Needs the 'cryptography' package (50.0.2 or later)
@@ -67,6 +67,7 @@ import secrets
 import socket
 import ssl
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -75,7 +76,7 @@ from typing import Callable, Optional
 
 log = logging.getLogger("quietroom.connector")
 
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +192,7 @@ def _read_frame(sock: ssl.SSLSocket) -> tuple[int, bytes]:
     body = _read_exact(sock, length)
     frame_type, flags, pad = struct.unpack(">BBH", body[:4])
     if flags != 0 or pad > length - _HEADER or frame_type not in (FRAME_CONTROL, FRAME_DECOY, FRAME_DATA):
-        raise ConnectorError("protocol error: malformed frame (is the server QuietRoom 5?)")
+        raise ConnectorError("protocol error: malformed frame (is the server QuietRoom 6?)")
     return frame_type, body[_HEADER:length - pad]
 
 
@@ -266,19 +267,21 @@ def _load_client_cert(ctx: ssl.SSLContext, cert_and_key_pem: str):
 
 
 # ---------------------------------------------------------------------------
-# End-to-end encryption (protocol 5)
+# End-to-end encryption (protocol 6)
 # ---------------------------------------------------------------------------
 #
 # Mirrors the Go package e2e (see docs/E2E_DESIGN.md): every key is created
 # per connection and kept in memory only. Direct messages and room keys travel
-# on pairwise channels (X25519 + ML-KEM-768, a KDF chain per direction); password rooms
-# use one sending chain per member, signed with Ed25519. Requires the
-# 'cryptography' package (50.0.2 or later).
+# on pairwise channels (X25519 + ML-KEM-768 + FrodoKEM-976, a KDF chain per
+# direction); password rooms use one sending chain per member, signed with
+# Ed25519 and ML-DSA-65. Requires the 'cryptography' package (50.0.2 or
+# later) and the liboqs shared library (0.16 or later) for FrodoKEM.
 
 try:
     from cryptography.exceptions import InvalidSignature, InvalidTag
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA65PublicKey
     from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
@@ -288,22 +291,120 @@ try:
     _CRYPTO_ERROR: Optional[str] = None
 except ImportError as _e:  # pragma: no cover - reported on connect()
     _CRYPTO_ERROR = (
-        "QuietRoom 5 encrypts direct messages and password rooms end to end and needs the "
+        "QuietRoom 6 encrypts direct messages and password rooms end to end and needs the "
         f"'cryptography' package, version 50.0.2 or later (pip install 'cryptography>=50.0.2'): {_e}"
     )
 
-_L_PAIR      = b"QuietRoom v5 pair"
-_L_PAIR_AAD  = b"QuietRoom v5 pair message"
-_L_ROOM_SALT = b"QuietRoom v5 room salt"
-_L_ROOM_VF   = b"QuietRoom v5 room verifier"
-_L_ROOM_AUTH = b"QuietRoom v5 room auth"
-_L_PROOF     = b"QuietRoom v5 room member"
-_L_ROOM_AAD  = b"QuietRoom v5 room message"
-_L_ROOM_SIG  = b"QuietRoom v5 room signature"
+
+class _FrodoKEM:
+    """FrodoKEM-976-SHAKE (ISO version, as in liboqs 0.16) through the liboqs
+    shared library, loaded with ctypes. The library is looked up in
+    $QUIETROOM_LIBOQS (a file path), $OQS_INSTALL_PATH/lib, the system's
+    library path and Homebrew's prefixes; nothing is downloaded."""
+
+    PK_LEN, SK_LEN, CT_LEN, SS_LEN = 15632, 31296, 15792, 24
+    MIN_VERSION = (0, 16)
+
+    def __init__(self):
+        import ctypes
+        import ctypes.util
+        names = {"darwin": ["liboqs.dylib"], "win32": ["oqs.dll", "liboqs.dll"]}.get(sys.platform, ["liboqs.so"])
+        candidates = []
+        if os.environ.get("QUIETROOM_LIBOQS"):
+            candidates.append(os.environ["QUIETROOM_LIBOQS"])
+        if os.environ.get("OQS_INSTALL_PATH"):
+            for sub in ("lib", "lib64", "bin"):
+                candidates += [os.path.join(os.environ["OQS_INSTALL_PATH"], sub, n) for n in names]
+        found = ctypes.util.find_library("oqs")
+        if found:
+            candidates.append(found)
+        for prefix in ("/opt/homebrew/lib", "/usr/local/lib"):
+            candidates += [os.path.join(prefix, n) for n in names]
+        lib, errors = None, []
+        for c in candidates:
+            try:
+                lib = ctypes.CDLL(c)
+                getattr(lib, "OQS_KEM_frodokem_976_shake_keypair")
+                break
+            except (OSError, AttributeError) as e:
+                errors.append(f"{c}: {e}")
+                lib = None
+        if lib is None:
+            raise ImportError("liboqs (0.16 or later) not found; install it (for example 'brew install liboqs') "
+                              "or set QUIETROOM_LIBOQS to the library file")
+        lib.OQS_version.restype = ctypes.c_char_p
+        version = lib.OQS_version().decode()
+        try:
+            parsed = tuple(int(x) for x in version.split("-")[0].split(".")[:2])
+        except ValueError:
+            parsed = (0, 0)
+        # Older liboqs releases implement an earlier, incompatible FrodoKEM.
+        if parsed < self.MIN_VERSION:
+            raise ImportError(f"liboqs {version} is too old; QuietRoom needs 0.16 or later")
+        self.version = version
+        u8p = ctypes.POINTER(ctypes.c_uint8)
+        for fn in ("keypair", "encaps", "decaps"):
+            f = getattr(lib, f"OQS_KEM_frodokem_976_shake_{fn}")
+            f.argtypes, f.restype = [u8p] * (2 if fn == "keypair" else 3), ctypes.c_int
+            setattr(self, "_" + fn, f)
+        self._ctypes = ctypes
+
+    def _buf(self, n: int, data: bytes = b""):
+        b = (self._ctypes.c_uint8 * n).from_buffer_copy(data) if data else (self._ctypes.c_uint8 * n)()
+        return b
+
+    def keypair(self) -> tuple[bytes, bytearray]:
+        pk, sk = self._buf(self.PK_LEN), self._buf(self.SK_LEN)
+        if self._keypair(pk, sk) != 0:
+            raise DecryptError("FrodoKEM key generation failed")
+        out = bytearray(sk)
+        self._ctypes.memset(sk, 0, self.SK_LEN)
+        return bytes(pk), out
+
+    def encaps(self, pk: bytes) -> tuple[bytes, bytes]:
+        if len(pk) != self.PK_LEN:
+            raise DecryptError("invalid public key")
+        ct, ss = self._buf(self.CT_LEN), self._buf(self.SS_LEN)
+        if self._encaps(ct, ss, self._buf(self.PK_LEN, pk)) != 0:
+            raise DecryptError("FrodoKEM encapsulation failed")
+        return bytes(ct), bytes(ss)
+
+    def decaps(self, sk: bytearray, ct: bytes) -> bytes:
+        if len(ct) != self.CT_LEN:
+            raise DecryptError("invalid ciphertext")
+        ss, skb = self._buf(self.SS_LEN), self._buf(self.SK_LEN, bytes(sk))
+        rc = self._decaps(ss, self._buf(self.CT_LEN, ct), skb)
+        self._ctypes.memset(skb, 0, self.SK_LEN)
+        if rc != 0:
+            raise DecryptError("invalid ciphertext")
+        return bytes(ss)
+
+
+try:
+    _FRODO: Optional[_FrodoKEM] = _FrodoKEM()
+except ImportError as _e:  # pragma: no cover - reported on connect()
+    _FRODO = None
+    _CRYPTO_ERROR = _CRYPTO_ERROR or (
+        f"QuietRoom 6 uses FrodoKEM-976 for end-to-end encryption, through the liboqs library: {_e}")
+
+_L_KEYS      = b"QuietRoom v6 keys"
+_L_PAIR      = b"QuietRoom v6 pair"
+_L_PAIR_AAD  = b"QuietRoom v6 pair message"
+_L_ROOM_SALT = b"QuietRoom v6 room salt"
+_L_ROOM_VF   = b"QuietRoom v6 room verifier"
+_L_ROOM_AUTH = b"QuietRoom v6 room auth"
+_L_PROOF     = b"QuietRoom v6 room member"
+_L_ROOM_AAD  = b"QuietRoom v6 room message"
+_L_ROOM_SIG  = b"QuietRoom v6 room signature"
+_L_ROOM_CTX  = b"QuietRoom v6 room"   # ML-DSA context string
 
 _KEY_LEN = 32
-_EK_LEN = 1184   # ML-KEM-768 encapsulation key
-_KEM_LEN = 1088  # ML-KEM-768 ciphertext
+_EK_LEN = 1184    # ML-KEM-768 encapsulation key
+_KEM_LEN = 1088   # ML-KEM-768 ciphertext
+_FK_LEN = 15632   # FrodoKEM-976 public key
+_FKEM_LEN = 15792 # FrodoKEM-976 ciphertext
+_QK_LEN = 1952    # ML-DSA-65 verification key
+_QSIG_LEN = 3309  # ML-DSA-65 signature
 _MAX_PADDED = 32 * 1024
 _MAX_SKIP = 1024
 _MAX_STORED = 256
@@ -407,24 +508,31 @@ class _RecvChain:
 
 
 class PublicKeys:
-    """A member's session public keys (X25519, Ed25519 and ML-KEM-768)."""
+    """A member's session public keys: X25519, Ed25519, ML-KEM-768,
+    FrodoKEM-976 and ML-DSA-65."""
 
-    def __init__(self, kx: bytes, sk: bytes, ek: bytes):
-        self.kx, self.sk, self.ek = kx, sk, ek
+    def __init__(self, kx: bytes, sk: bytes, ek: bytes, fk: bytes, qk: bytes):
+        self.kx, self.sk, self.ek, self.fk, self.qk = kx, sk, ek, fk, qk
+        # Stands for all five keys in channel derivation, safety numbers and proofs.
+        self.digest = hashlib.sha512(_pack(_L_KEYS, kx, sk, ek, fk, qk)).digest()
 
     def __eq__(self, other) -> bool:
-        return isinstance(other, PublicKeys) and (self.kx, self.sk, self.ek) == (other.kx, other.sk, other.ek)
+        return isinstance(other, PublicKeys) and (self.kx, self.sk, self.ek, self.fk, self.qk) == (
+            other.kx, other.sk, other.ek, other.fk, other.qk)
 
     @classmethod
-    def parse(cls, kx, sk, ek) -> "PublicKeys":
+    def parse(cls, kx, sk, ek, fk, qk) -> "PublicKeys":
         k, s, e = _unb64(kx, _KEY_LEN), _unb64(sk, _KEY_LEN), _unb64(ek, _EK_LEN)
-        if len(k) != _KEY_LEN or len(s) != _KEY_LEN or len(e) != _EK_LEN:
+        f, q = _unb64(fk, _FK_LEN), _unb64(qk, _QK_LEN)
+        if (len(k) != _KEY_LEN or len(s) != _KEY_LEN or len(e) != _EK_LEN
+                or len(f) != _FK_LEN or len(q) != _QK_LEN):
             raise DecryptError("invalid public key")
         try:
             MLKEM768PublicKey.from_public_bytes(e)  # checks the FIPS 203 encoding
+            MLDSA65PublicKey.from_public_bytes(q)
         except ValueError as err:
             raise DecryptError("invalid public key") from err
-        return cls(k, s, e)
+        return cls(k, s, e, f, q)
 
 
 class Identity:
@@ -434,29 +542,36 @@ class Identity:
         self._kx = X25519PrivateKey.generate()
         self._sk = Ed25519PrivateKey.generate()
         self._dk = MLKEM768PrivateKey.generate()
+        self._qk = MLDSA65PrivateKey.generate()
+        fk, self._fdk = _FRODO.keypair()
         raw = (Encoding.Raw, PublicFormat.Raw)
         self.public = PublicKeys(self._kx.public_key().public_bytes(*raw), self._sk.public_key().public_bytes(*raw),
-                                 self._dk.public_key().public_bytes_raw())
+                                 self._dk.public_key().public_bytes_raw(), fk,
+                                 self._qk.public_key().public_bytes_raw())
 
     def pair(self, peer: PublicKeys) -> "Pair":
         return Pair(self, peer)
 
-    def sign(self, data: bytes) -> bytes:
-        return self._sk.sign(data)
+    def sign(self, data: bytes) -> tuple[bytes, bytes]:
+        """Ed25519 and ML-DSA-65 signatures over data."""
+        return self._sk.sign(data), self._qk.sign(data, _L_ROOM_CTX)
 
 
-def _pair_chain(shared: bytes, kem_secret: bytes, frm: PublicKeys, to: PublicKeys, kem_ct: bytes) -> bytes:
-    """Chain key for messages from frm to to: X25519 and ML-KEM secrets together."""
-    return _hkdf(shared + kem_secret, _pack(_L_PAIR, frm.kx, frm.sk, frm.ek, to.kx, to.sk, to.ek, kem_ct))
+def _pair_chain(shared: bytes, k1: bytes, k2: bytes, frm: PublicKeys, to: PublicKeys,
+                c1: bytes, c2: bytes) -> bytes:
+    """Chain key for messages from frm to to: X25519, ML-KEM and FrodoKEM secrets together."""
+    return _hkdf(shared + k1 + k2, _pack(_L_PAIR, frm.digest, to.digest, c1, c2))
 
 
 class Pair:
     """Encrypted channel to one member: direct messages, file offers, room keys.
 
-    Each direction has its own chain, keyed by X25519 plus an ML-KEM-768
-    secret the sender encapsulated to the recipient. Our ciphertext goes out
-    once, in a kem message ahead of our first message (take_kem); the
-    receiving chain starts when the peer's arrives (accept_kem).
+    Each direction has its own chain, keyed by X25519 plus an ML-KEM-768 and
+    a FrodoKEM-976 secret the sender encapsulated to the recipient. Our
+    ciphertexts go out once, in a kem message ahead of our first message
+    (take_kem); the receiving chain starts when the peer's arrive
+    (accept_kem). The encapsulations run on first use, not when the peer's
+    keys arrive.
     """
 
     def __init__(self, me: Identity, peer: PublicKeys):
@@ -464,36 +579,54 @@ class Pair:
             raise DecryptError("cannot open a channel to ourselves")
         try:
             shared = me._kx.exchange(X25519PublicKey.from_public_bytes(peer.kx))
-            kem_secret, kem_ct = MLKEM768PublicKey.from_public_bytes(peer.ek).encapsulate()
-        except ValueError as e:  # low-order point, malformed ML-KEM key
+        except ValueError as e:  # low-order point
             raise DecryptError("invalid public key") from e
         self._id, self.me, self.peer = me, me.public, peer
         self._shared: Optional[bytes] = shared
-        self._kem_out: Optional[bytes] = kem_ct
-        self._send_ck = _pair_chain(shared, kem_secret, me.public, peer, kem_ct)
+        self._kem_out: Optional[tuple[bytes, bytes]] = None
+        self._send_ck: Optional[bytes] = None
         self._send_n = 0
         self._recv: Optional[_RecvChain] = None
         self._lock = threading.Lock()
 
-    def take_kem(self) -> Optional[bytes]:
-        """Our ML-KEM ciphertext the first time, None afterwards."""
-        with self._lock:
-            ct, self._kem_out = self._kem_out, None
-            return ct
+    def _open_send(self):
+        """Create the sending chain on first use. Called with the lock held."""
+        if self._send_ck is not None:
+            return
+        try:
+            k1, c1 = MLKEM768PublicKey.from_public_bytes(self.peer.ek).encapsulate()
+        except ValueError as e:
+            raise DecryptError("invalid public key") from e
+        c2, k2 = _FRODO.encaps(self.peer.fk)
+        self._send_ck = _pair_chain(self._shared, k1, k2, self.me, self.peer, c1, c2)
+        self._kem_out = (c1, c2)
+        self._forget_shared()
 
-    def accept_kem(self, ct: bytes):
-        """Start the receiving chain; a channel accepts one ciphertext."""
-        if len(ct) != _KEM_LEN:
+    def _forget_shared(self):
+        if self._send_ck is not None and self._recv is not None:
+            self._shared = None
+
+    def take_kem(self) -> Optional[tuple[bytes, bytes]]:
+        """Our (ML-KEM, FrodoKEM) ciphertexts the first time, None afterwards."""
+        with self._lock:
+            self._open_send()
+            kem, self._kem_out = self._kem_out, None
+            return kem
+
+    def accept_kem(self, ct: bytes, fct: bytes):
+        """Start the receiving chain; a channel accepts one kem message."""
+        if len(ct) != _KEM_LEN or len(fct) != _FKEM_LEN:
             raise DecryptError("invalid ciphertext")
         with self._lock:
             if self._recv is not None or self._shared is None:
                 raise DecryptError("key exchange already done")
             try:
-                kem_secret = self._id._dk.decapsulate(ct)
+                k1 = self._id._dk.decapsulate(ct)
             except ValueError as e:
                 raise DecryptError("invalid ciphertext") from e
-            self._recv = _RecvChain(_pair_chain(self._shared, kem_secret, self.peer, self.me, ct))
-            self._shared = None
+            k2 = _FRODO.decaps(self._id._fdk, fct)
+            self._recv = _RecvChain(_pair_chain(self._shared, k1, k2, self.peer, self.me, ct, fct))
+            self._forget_shared()
 
     @staticmethod
     def _aad(kind: str, frm: PublicKeys, to: PublicKeys, n: int) -> bytes:
@@ -502,6 +635,7 @@ class Pair:
     def seal(self, kind: str, plain: bytes) -> tuple[int, bytes]:
         padded = _pad(plain)
         with self._lock:
+            self._open_send()
             mk, self._send_ck = _step(self._send_ck)
             n = self._send_n
             self._send_n += 1
@@ -519,8 +653,8 @@ class Pair:
 
 def safety_number(user: str, pub: PublicKeys) -> str:
     """A member's 30-digit safety number for one session (see /verify)."""
-    keys = pub.kx + pub.sk + pub.ek
-    h = hashlib.sha512(_pack(b"QuietRoom v5 safety number", user.lower().encode(), keys)).digest()
+    keys = pub.digest
+    h = hashlib.sha512(_pack(b"QuietRoom v6 safety number", user.lower().encode(), keys)).digest()
     for _ in range(5200):
         h = hashlib.sha512(h + keys).digest()
     return " ".join(f"{int.from_bytes(h[i * 5:i * 5 + 5], 'big') % 100000:05d}" for i in range(6))
@@ -538,7 +672,7 @@ class RoomSecret:
         self._auth = _hkdf(secret, _L_ROOM_AUTH)
 
     def proof(self, user: str, pub: PublicKeys) -> bytes:
-        return _hmac(self._auth, _pack(_L_PROOF, self.room.encode(), user.lower().encode(), pub.kx, pub.sk, pub.ek))
+        return _hmac(self._auth, _pack(_L_PROOF, self.room.encode(), user.lower().encode(), pub.digest))
 
     def check(self, user: str, pub: PublicKeys, proof: bytes) -> bool:
         return hmac.compare_digest(self.proof(user, pub), proof)
@@ -577,14 +711,16 @@ class _Sender:
             return None
         return self._start, 0
 
-    def seal(self, me: Identity, plain: bytes) -> tuple[int, int, bytes, bytes]:
+    def seal(self, me: Identity, plain: bytes) -> tuple[int, int, bytes, bytes, bytes]:
+        """Returns (kid, n, ct, Ed25519 signature, ML-DSA-65 signature)."""
         mk, self.ck = _step(self.ck)
         n = self.n
         self.n += 1
         if self.n >= _START_WINDOW:
             self._start = None
         ct = _seal_once(mk, _pad(plain), _room_aad(self.room, me.public, self.kid, n))
-        return self.kid, n, ct, me.sign(_room_sig_input(self.room, self.kid, n, ct))
+        sig, qsig = me.sign(_room_sig_input(self.room, self.kid, n, ct))
+        return self.kid, n, ct, sig, qsig
 
 
 class _Receiver:
@@ -594,11 +730,16 @@ class _Receiver:
         self.room, self.frm, self.kid = room, frm, kid
         self._chain = _RecvChain(ck, n)
 
-    def open(self, kid: int, n: int, ct: bytes, sig: bytes) -> bytes:
+    def open(self, kid: int, n: int, ct: bytes, sig: bytes, qsig: bytes) -> bytes:
+        """Checks both signatures (Ed25519 and ML-DSA-65), then decrypts."""
         if kid != self.kid:
             raise DecryptError("unknown key id")
+        if len(sig) != 64 or len(qsig) != _QSIG_LEN:
+            raise DecryptError("bad signature")
+        data = _room_sig_input(self.room, kid, n, ct)
         try:
-            Ed25519PublicKey.from_public_bytes(self.frm.sk).verify(sig, _room_sig_input(self.room, kid, n, ct))
+            Ed25519PublicKey.from_public_bytes(self.frm.sk).verify(sig, data)
+            MLDSA65PublicKey.from_public_bytes(self.frm.qk).verify(qsig, data, _L_ROOM_CTX)
         except (InvalidSignature, ValueError) as e:
             raise DecryptError("bad signature") from e
         mk, commit = self._chain.key(n)
@@ -877,9 +1018,10 @@ class QuietRoomConnector:
         with self._e2e_lock:
             r = self._secure_rooms.get(room)
             if r is not None:
-                kid, n, ct, sig = r.sender.seal(self._id, json.dumps({"text": text}).encode())
+                kid, n, ct, sig, qsig = r.sender.seal(self._id, json.dumps({"text": text}).encode())
                 self._remember((room, kid, n), text)
-                self._send({"t": "chat", "room": room, "kid": kid, "n": n, "ct": _b64(ct), "sig": _b64(sig)})
+                self._send({"t": "chat", "room": room, "kid": kid, "n": n, "ct": _b64(ct), "sig": _b64(sig),
+                            "qsig": _b64(qsig)})
                 return
             if room in self._joining:
                 raise ConnectorError(f"still joining {room}; try again in a moment")
@@ -1038,7 +1180,8 @@ class QuietRoomConnector:
         self._sock.settimeout(self._cfg.connect_timeout)
         pub = self._id.public
         self._send({"t": "hello", "v": PROTOCOL_VERSION, "user": self._cfg.username,
-                    "kx": _b64(pub.kx), "sk": _b64(pub.sk), "ek": _b64(pub.ek)})
+                    "kx": _b64(pub.kx), "sk": _b64(pub.sk), "ek": _b64(pub.ek),
+                    "fk": _b64(pub.fk), "qk": _b64(pub.qk)})
         while True:
             frame_type, payload = _read_frame(self._sock)
             if frame_type != FRAME_CONTROL:
@@ -1110,7 +1253,7 @@ class QuietRoomConnector:
         elif t == "dm":
             self._dm(msg)
         elif t == "peer":
-            self._add_peer(msg.get("user", ""), msg.get("kx"), msg.get("sk"), msg.get("ek"))
+            self._add_peer(msg.get("user", ""), msg)
         elif t == "kem":
             self._kem(msg)
         elif t == "rhello":
@@ -1126,7 +1269,7 @@ class QuietRoomConnector:
                     else:
                         self._joined_rooms.discard(room)
             if t == "joined" and room is None and user != me:
-                self._add_peer(user, msg.get("kx"), msg.get("sk"), msg.get("ek"))
+                self._add_peer(user, msg)
             elif t == "joined" and room and user == me:
                 self._joined_secure(room, bool(msg.get("locked")))
             elif t == "left" and room is None and user != me:
@@ -1168,11 +1311,12 @@ class QuietRoomConnector:
         while len(self._sent) > 1024:
             self._sent.pop(next(iter(self._sent)))
 
-    def _add_peer(self, name: str, kx, sk, ek):
+    def _add_peer(self, name: str, msg: dict):
+        """A member's session keys from a peer or joined message."""
         if not name or name.lower() == self._cfg.username.lower():
             return
         try:
-            pub = PublicKeys.parse(kx, sk, ek)
+            pub = PublicKeys.parse(msg.get("kx"), msg.get("sk"), msg.get("ek"), msg.get("fk"), msg.get("qk"))
             pair = self._id.pair(pub)
         except DecryptError:
             return
@@ -1196,21 +1340,21 @@ class QuietRoomConnector:
             self._peer_added.wait(remaining)
 
     def _seal_pair(self, peer: tuple, kind: str, plain: bytes) -> tuple[int, bytes]:
-        """Encrypt to a member, sending our ML-KEM ciphertext first if this is
-        the channel's first message. Caller holds _e2e_lock."""
+        """Encrypt to a member, sending our ML-KEM and FrodoKEM ciphertexts
+        first if this is the channel's first message. Caller holds _e2e_lock."""
         kem = peer[2].take_kem()
         if kem is not None:
-            self._send({"t": "kem", "to": peer[0], "ct": _b64(kem)})
+            self._send({"t": "kem", "to": peer[0], "ct": _b64(kem[0]), "fct": _b64(kem[1])})
         return peer[2].seal(kind, plain)
 
     def _kem(self, msg: dict):
-        """A member's ML-KEM ciphertext: starts our receiving chain with them."""
+        """A member's ML-KEM and FrodoKEM ciphertexts: start our receiving chain with them."""
         with self._e2e_lock:
             peer = self._peers.get(msg.get("from", "").lower())
         if peer is None:
             return
         try:
-            peer[2].accept_kem(_unb64(msg.get("ct", ""), _KEM_LEN))
+            peer[2].accept_kem(_unb64(msg.get("ct", ""), _KEM_LEN), _unb64(msg.get("fct", ""), _FKEM_LEN))
         except DecryptError:
             pass  # a second or broken one is refused; the channel stays as it was
 
@@ -1376,6 +1520,7 @@ class QuietRoomConnector:
             return
         try:
             ct, sig = _unb64(msg.get("ct", ""), _MAX_CIPHER_B64), _unb64(msg.get("sig", ""), 64)
+            qsig = _unb64(msg.get("qsig", ""), _QSIG_LEN)
         except DecryptError:
             return
         with self._e2e_lock:
@@ -1390,7 +1535,7 @@ class QuietRoomConnector:
                     queue.append(msg)  # their key is on its way
                 return
             try:
-                plain = member.recv.open(kid, n, ct, sig)
+                plain = member.recv.open(kid, n, ct, sig, qsig)
             except DecryptError:
                 plain = None
         if plain is None:

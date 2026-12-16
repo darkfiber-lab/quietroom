@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+Protocol 6: not compatible with 5.x servers and clients. Update the server and every client (CLI, GUI, Python connector, mobile) together.
+
+### Added
+- **A third key agreement: FrodoKEM-976** — direct messages, files and password-room keys are now keyed by X25519, ML-KEM-768 and FrodoKEM-976 together, so recorded traffic stays private unless all three are broken. FrodoKEM relies on plain lattices rather than ML-KEM's structured ones, so a weakness in ML-KEM or its standard alone does not expose anything. The Go implementation (`e2e/frodo976`) reproduces the reference known-answer tests and was cross-checked against liboqs.
+- **Post-quantum signatures in password rooms** — room messages carry an ML-DSA-65 (FIPS 204) signature next to the Ed25519 one, and are accepted only if both verify.
+
+### Changed
+- **Protocol 6** — `hello`, `peer` and `joined` carry two more keys (`fk`, `qk`); the `kem` message carries a FrodoKEM ciphertext (`fct`) next to the ML-KEM one; room messages carry `qsig`. Safety numbers and room proofs cover all five keys, so they differ from 5.x. Servers refuse protocol 5 clients, and the other way round.
+- **Larger messages** — session keys grow from about 2 KB to about 25 KB per member, the first message to each member is preceded by a ~23 KB `kem` message, and room messages grow by about 4.4 KB. Direct messages and file transfers are unchanged.
+- **Faster joins** — the post-quantum encapsulations run when you first message a member, not for everyone online when you join.
+- **Python connector** — needs the liboqs shared library (0.16 or later) for FrodoKEM, next to `cryptography`. See connector/README.md.
+
+---
+
 ## [5.0.1] - 2026-12-02
 
 Compatible with 5.0 servers and clients (protocol 5); only the GUI changes.

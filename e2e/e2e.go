@@ -12,13 +12,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-// Package e2e implements QuietRoom's end-to-end encryption (protocol 5):
+// Package e2e implements QuietRoom's end-to-end encryption (protocol 6):
 // direct messages, file transfers and password rooms are encrypted between
 // clients, so the server relays data it cannot read. See docs/E2E_DESIGN.md.
 //
 // Every key is created per connection and kept in memory only. The package
-// uses standard primitives only: X25519, ML-KEM-768, Ed25519, HKDF-SHA256,
-// HMAC-SHA256, SHA-512, ChaCha20-Poly1305 and Argon2id.
+// uses standard primitives only: X25519, ML-KEM-768, FrodoKEM-976, Ed25519,
+// ML-DSA-65, HKDF-SHA256, HMAC-SHA256, SHA-512, ChaCha20-Poly1305 and
+// Argon2id.
 package e2e
 
 import (
@@ -28,36 +29,46 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"golang.org/x/crypto/chacha20poly1305"
+
+	"github.com/darkfiber-lab/quietroom/e2e/frodo976"
 )
 
 // KeyLen is the length of the X25519 and Ed25519 public keys and of every
 // symmetric key.
 const KeyLen = 32
 
-// ML-KEM-768 sizes: the encapsulation (public) key and a ciphertext.
+// Sizes of the post-quantum keys, ciphertexts and signatures.
 const (
-	EKLen  = mlkem.EncapsulationKeySize768
-	KEMLen = mlkem.CiphertextSize768
+	EKLen   = mlkem.EncapsulationKeySize768 // ML-KEM-768 encapsulation key
+	KEMLen  = mlkem.CiphertextSize768       // ML-KEM-768 ciphertext
+	FKLen   = frodo976.PublicKeySize        // FrodoKEM-976 public key
+	FKEMLen = frodo976.CiphertextSize       // FrodoKEM-976 ciphertext
+	QKLen   = mldsa65.PublicKeySize         // ML-DSA-65 verification key
+	QSigLen = mldsa65.SignatureSize         // ML-DSA-65 signature
 )
 
 // Domain-separation labels. Changing any of them changes the protocol.
 const (
-	labelPair     = "QuietRoom v5 pair"
-	labelPairAAD  = "QuietRoom v5 pair message"
-	labelRoomSalt = "QuietRoom v5 room salt"
-	labelRoomVf   = "QuietRoom v5 room verifier"
-	labelRoomAuth = "QuietRoom v5 room auth"
-	labelProof    = "QuietRoom v5 room member"
-	labelRoomAAD  = "QuietRoom v5 room message"
-	labelRoomSig  = "QuietRoom v5 room signature"
-	labelFile     = "QuietRoom v5 file"
-	labelSafety   = "QuietRoom v5 safety number"
+	labelKeys     = "QuietRoom v6 keys"
+	labelPair     = "QuietRoom v6 pair"
+	labelPairAAD  = "QuietRoom v6 pair message"
+	labelRoomSalt = "QuietRoom v6 room salt"
+	labelRoomVf   = "QuietRoom v6 room verifier"
+	labelRoomAuth = "QuietRoom v6 room auth"
+	labelProof    = "QuietRoom v6 room member"
+	labelRoomAAD  = "QuietRoom v6 room message"
+	labelRoomSig  = "QuietRoom v6 room signature"
+	labelRoomCtx  = "QuietRoom v6 room" // ML-DSA context string
+	labelFile     = "QuietRoom v6 file"
+	labelSafety   = "QuietRoom v6 safety number"
 )
 
 var (
@@ -121,33 +132,62 @@ func hmacSHA256(key []byte, data ...[]byte) []byte {
 type PublicKeys struct {
 	KX []byte // X25519, for key agreement
 	SK []byte // Ed25519, for signing room messages
-	EK []byte // ML-KEM-768 encapsulation key, for key agreement with X25519
+	EK []byte // ML-KEM-768 encapsulation key, for key agreement
+	FK []byte // FrodoKEM-976 public key, for key agreement
+	QK []byte // ML-DSA-65 verification key, for signing room messages with SK
+
+	digest [sha512.Size]byte // Digest of the keys, set by ParsePublicKeys and NewIdentity
 }
 
+// EncodedKeys are session public keys as control-message fields (base64).
+type EncodedKeys struct{ KX, SK, EK, FK, QK string }
+
 // Encode returns the keys as control-message fields.
-func (p PublicKeys) Encode() (kx, sk, ek string) { return Encode(p.KX), Encode(p.SK), Encode(p.EK) }
+func (p PublicKeys) Encode() EncodedKeys {
+	return EncodedKeys{KX: Encode(p.KX), SK: Encode(p.SK), EK: Encode(p.EK), FK: Encode(p.FK), QK: Encode(p.QK)}
+}
+
+// Digest identifies the five session keys: SHA-512 over all of them. It
+// stands for the member's keys in channel derivation, safety numbers and
+// room proofs, so a change to any key changes all of those.
+func (p PublicKeys) Digest() []byte { return p.digest[:] }
+
+func (p *PublicKeys) setDigest() {
+	p.digest = sha512.Sum512(pack([]byte(labelKeys), p.KX, p.SK, p.EK, p.FK, p.QK))
+}
 
 // Equal reports whether two key sets are the same.
 func (p PublicKeys) Equal(o PublicKeys) bool {
-	return hmac.Equal(p.KX, o.KX) && hmac.Equal(p.SK, o.SK) && hmac.Equal(p.EK, o.EK)
+	return hmac.Equal(p.digest[:], o.digest[:]) && hmac.Equal(p.KX, o.KX) && hmac.Equal(p.SK, o.SK) &&
+		hmac.Equal(p.EK, o.EK) && hmac.Equal(p.FK, o.FK) && hmac.Equal(p.QK, o.QK)
 }
 
 // ParsePublicKeys decodes and checks keys from control-message fields.
-func ParsePublicKeys(kx, sk, ek string) (PublicKeys, error) {
-	k, err1 := Decode(kx, KeyLen)
-	s, err2 := Decode(sk, KeyLen)
-	e, err3 := Decode(ek, EKLen)
-	if err1 != nil || err2 != nil || err3 != nil || len(k) != KeyLen || len(s) != ed25519.PublicKeySize || len(e) != EKLen {
+func ParsePublicKeys(e EncodedKeys) (PublicKeys, error) {
+	kx, err1 := Decode(e.KX, KeyLen)
+	sk, err2 := Decode(e.SK, KeyLen)
+	ek, err3 := Decode(e.EK, EKLen)
+	fk, err4 := Decode(e.FK, FKLen)
+	qk, err5 := Decode(e.QK, QKLen)
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil ||
+		len(kx) != KeyLen || len(sk) != ed25519.PublicKeySize || len(ek) != EKLen || len(fk) != FKLen || len(qk) != QKLen {
 		return PublicKeys{}, ErrKey
 	}
-	if _, err := ecdh.X25519().NewPublicKey(k); err != nil {
+	if _, err := ecdh.X25519().NewPublicKey(kx); err != nil {
 		return PublicKeys{}, ErrKey
 	}
 	// Checks the encoding as FIPS 203 requires (every coefficient below q).
-	if _, err := mlkem.NewEncapsulationKey768(e); err != nil {
+	if _, err := mlkem.NewEncapsulationKey768(ek); err != nil {
 		return PublicKeys{}, ErrKey
 	}
-	return PublicKeys{KX: k, SK: s, EK: e}, nil
+	// Every FrodoKEM-976 public key of the right length is valid (q = 2^16).
+	var q mldsa65.PublicKey
+	if err := q.UnmarshalBinary(qk); err != nil {
+		return PublicKeys{}, ErrKey
+	}
+	p := PublicKeys{KX: kx, SK: sk, EK: ek, FK: fk, QK: qk}
+	p.setDigest()
+	return p, nil
 }
 
 // Identity is this connection's key pair. It lives for one connection.
@@ -155,6 +195,8 @@ type Identity struct {
 	kx  *ecdh.PrivateKey
 	sk  ed25519.PrivateKey
 	dk  *mlkem.DecapsulationKey768
+	fk  *frodo976.PrivateKey
+	qk  *mldsa65.PrivateKey
 	pub PublicKeys
 }
 
@@ -172,9 +214,20 @@ func NewIdentity() (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Identity{kx: kx, sk: sk, dk: dk, pub: PublicKeys{
+	fk, err := frodo976.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	qpub, qk, err := mldsa65.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	id := &Identity{kx: kx, sk: sk, dk: dk, fk: fk, qk: qk, pub: PublicKeys{
 		KX: kx.PublicKey().Bytes(), SK: spub, EK: dk.EncapsulationKey().Bytes(),
-	}}, nil
+		FK: fk.PublicKey(), QK: qpub.Bytes(),
+	}}
+	id.pub.setDigest()
+	return id, nil
 }
 
 // Public returns the session public keys.

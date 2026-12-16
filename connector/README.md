@@ -1,6 +1,6 @@
 # QuietRoom Connector
 
-A Python library for building automated clients on top of a QuietRoom server. Handles the full protocol stack (QuietRoom protocol 5: TLS 1.3 with the access key, framed and padded messages, end-to-end encryption, decoys and keepalives) and exposes a clean callback-based interface.
+A Python library for building automated clients on top of a QuietRoom server. Handles the full protocol stack (QuietRoom protocol 6: TLS 1.3 with the access key, framed and padded messages, end-to-end encryption, decoys and keepalives) and exposes a clean callback-based interface.
 
 The connector maintains a persistent connection for as long as it runs. The username it registers appears on the server from the moment `connect()` returns until `disconnect()` is called or the process exits.
 
@@ -8,13 +8,48 @@ The connector maintains a persistent connection for as long as it runs. The user
 
 ## Requirements
 
-The connector needs one package, `cryptography` (version 50.0.2 or later), for the end-to-end encryption of direct messages and password rooms:
+For the end-to-end encryption of direct messages and password rooms, the connector needs the `cryptography` package (version 50.0.2 or later) and the [liboqs](https://openquantumsafe.org/) shared library, version 0.16 or later, which provides FrodoKEM-976:
 
 ```bash
 pip install 'cryptography>=50.0.2'
+brew install liboqs            # macOS (Homebrew)
 ```
 
-Python 3.11 or higher, and a QuietRoom 5 server. `quietroom_access.pem` must be copied from the server to the working directory. It is secret (it contains the access key) and is replaced every time the server restarts.
+On other systems, install liboqs 0.16 or later from your package manager if it has one that recent, or build it from source as below. The connector finds the library on the system library path, in Homebrew's prefixes, under `$OQS_INSTALL_PATH/lib`, or at the exact path in `$QUIETROOM_LIBOQS`. It never downloads anything. Older liboqs releases implement an earlier, incompatible FrodoKEM and are refused.
+
+### Building liboqs from source
+
+The connector only needs FrodoKEM-976, so a minimal build is enough (it takes a few seconds). You need a C compiler, CMake 3.18 or later and Ninja (`pip install cmake ninja` works if your system has none). These are the steps CI uses:
+
+```bash
+# 1. Download the 0.16.0 release source and check it
+curl -sSfL -o liboqs-0.16.0.tar.gz \
+  https://github.com/open-quantum-safe/liboqs/archive/refs/tags/0.16.0.tar.gz
+echo "162d5b510518ee5f285f82fa1f16402a885176e818bf1b1a4c3c91c9a2f01eae  liboqs-0.16.0.tar.gz" \
+  | sha256sum -c -                # macOS: shasum -a 256 -c -
+
+# 2. Unpack, configure (shared library, FrodoKEM-976 only), build and install
+mkdir liboqs-src && tar xzf liboqs-0.16.0.tar.gz -C liboqs-src --strip-components=1
+cmake -S liboqs-src -B liboqs-build -G Ninja \
+  -DBUILD_SHARED_LIBS=ON -DOQS_BUILD_ONLY_LIB=ON \
+  -DOQS_MINIMAL_BUILD="KEM_frodokem_976_shake" \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local/liboqs"
+cmake --build liboqs-build
+cmake --install liboqs-build
+
+# 3. Tell the connector where the library is
+export QUIETROOM_LIBOQS="$HOME/.local/liboqs/lib/liboqs.so"      # Linux
+export QUIETROOM_LIBOQS="$HOME/.local/liboqs/lib/liboqs.dylib"   # macOS
+```
+
+Keep the downloaded archive, the source and the installed library together, or install to a system prefix (`-DCMAKE_INSTALL_PREFIX=/usr/local`, then `sudo cmake --install liboqs-build` and, on Linux, `sudo ldconfig`), in which case `QUIETROOM_LIBOQS` is not needed. To check the result:
+
+```bash
+# run in the connector directory; prints "ok", or why the encryption libraries cannot be used
+python3 -c "import quietroom_connector as q; print(q._CRYPTO_ERROR or 'ok')"
+```
+
+Python 3.11 or higher, and a QuietRoom 6 server. `quietroom_access.pem` must be copied from the server to the working directory. It is secret (it contains the access key) and is replaced every time the server restarts.
 
 ---
 
