@@ -180,7 +180,12 @@ QUIETROOM_RACE=1 go test -race ./tests/attack/      # hostile clients
 
 - **Integration tests** run real servers with the client library, the CLI
   (in a pseudo-terminal) and the Python connector: chat, rooms, DMs, and
-  large, concurrent and interrupted file transfers.
+  large, concurrent and interrupted file transfers. The connector tests need
+  `python3` with the pinned packages
+  (`pip install --require-hashes -r tests/integration/testdata/requirements.txt`)
+  and liboqs 0.16 or later; see
+  [Building liboqs from source](connector/README.md#building-liboqs-from-source)
+  and set `QUIETROOM_LIBOQS` to the built library.
 - **Attack tests** try to get in or break the server: missing, forged and
   stale access keys, malformed frames, spoofed fields, hostile names,
   flow-control abuse, floods, reconnect races, slow readers, and metadata
