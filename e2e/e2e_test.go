@@ -17,9 +17,12 @@ package e2e
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 func mustID(t *testing.T) *Identity {
@@ -46,13 +49,23 @@ func pairs(t *testing.T) (a, b *Pair, ida, idb *Identity) {
 	return a, b, ida, idb
 }
 
+// take returns a channel's kem message, failing the test if there is none.
+func take(t *testing.T, p *Pair) KEM {
+	t.Helper()
+	k, err := p.TakeKEM()
+	if err != nil || k == nil {
+		t.Fatalf("TakeKEM: %v", err)
+	}
+	return *k
+}
+
 // exchangeKEM delivers each side's kem message to the other.
 func exchangeKEM(t *testing.T, a, b *Pair) {
 	t.Helper()
-	if err := b.AcceptKEM(a.TakeKEM()); err != nil {
+	if err := b.AcceptKEM(take(t, a)); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AcceptKEM(b.TakeKEM()); err != nil {
+	if err := a.AcceptKEM(take(t, b)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -61,8 +74,11 @@ func TestPairKEMExchange(t *testing.T) {
 	ida, idb := mustID(t), mustID(t)
 	a, _ := ida.NewPair(idb.Public())
 	b, _ := idb.NewPair(ida.Public())
+	if a.sendSet || a.kemOut != nil {
+		t.Fatal("encapsulated before the first message")
+	}
 
-	// Sending works at once; reading waits for the sender's ciphertext.
+	// Sending works at once; reading waits for the sender's ciphertexts.
 	n, ct, err := a.Seal("dm", []byte("early"))
 	if err != nil {
 		t.Fatal(err)
@@ -70,12 +86,20 @@ func TestPairKEMExchange(t *testing.T) {
 	if _, err := b.Open("dm", n, ct); err == nil {
 		t.Fatal("message opened before the kem message")
 	}
-	kem := a.TakeKEM()
-	if len(kem) != KEMLen || a.TakeKEM() != nil {
-		t.Fatal("TakeKEM must hand out the ciphertext exactly once")
+	kem := take(t, a)
+	if len(kem.ML) != KEMLen || len(kem.Frodo) != FKEMLen {
+		t.Fatal("ciphertext sizes")
 	}
-	if b.AcceptKEM(kem[:KEMLen-1]) == nil {
-		t.Fatal("short ciphertext accepted")
+	if again, _ := a.TakeKEM(); again != nil {
+		t.Fatal("TakeKEM must hand out the ciphertexts exactly once")
+	}
+	for _, bad := range []KEM{
+		{ML: kem.ML[:KEMLen-1], Frodo: kem.Frodo}, {ML: kem.ML, Frodo: kem.Frodo[:FKEMLen-1]},
+		{ML: kem.ML}, {Frodo: kem.Frodo},
+	} {
+		if b.AcceptKEM(bad) == nil {
+			t.Fatal("short ciphertext accepted")
+		}
 	}
 	if err := b.AcceptKEM(kem); err != nil {
 		t.Fatal(err)
@@ -83,10 +107,10 @@ func TestPairKEMExchange(t *testing.T) {
 	if got, err := b.Open("dm", n, ct); err != nil || string(got) != "early" {
 		t.Fatalf("message sealed before the kem message: %q %v", got, err)
 	}
-	// A second ciphertext (for example one a server made up) is refused and
+	// A second kem message (for example one a server made up) is refused and
 	// leaves the channel working.
 	fake, _ := mustID(t).NewPair(idb.Public())
-	if b.AcceptKEM(fake.TakeKEM()) == nil {
+	if b.AcceptKEM(take(t, fake)) == nil {
 		t.Fatal("second kem message accepted")
 	}
 	n, ct, _ = a.Seal("dm", []byte("later"))
@@ -95,30 +119,46 @@ func TestPairKEMExchange(t *testing.T) {
 	}
 }
 
-func TestPairNeedsBothSecrets(t *testing.T) {
-	// The server swaps alice's ML-KEM ciphertext for one it made itself to
-	// bob's key: the X25519 secret alone is not enough, nothing decrypts.
+func TestPairNeedsAllSecrets(t *testing.T) {
+	// The server swaps one of alice's ciphertexts for one it made itself to
+	// bob's key: without every one of the sender's secrets, nothing decrypts.
 	ida, idb := mustID(t), mustID(t)
-	a, _ := ida.NewPair(idb.Public())
-	b, _ := idb.NewPair(ida.Public())
-	a.TakeKEM()
 	byServer, _ := mustID(t).NewPair(idb.Public())
-	if err := b.AcceptKEM(byServer.TakeKEM()); err != nil {
-		t.Fatal(err)
-	}
-	n, ct, _ := a.Seal("dm", []byte("hi"))
-	if _, err := b.Open("dm", n, ct); err == nil {
-		t.Fatal("decrypted without the sender's ML-KEM secret")
+	forged := take(t, byServer)
+	for name, swap := range map[string]func(k KEM) KEM{
+		"ML-KEM":   func(k KEM) KEM { return KEM{ML: forged.ML, Frodo: k.Frodo} },
+		"FrodoKEM": func(k KEM) KEM { return KEM{ML: k.ML, Frodo: forged.Frodo} },
+	} {
+		a, _ := ida.NewPair(idb.Public())
+		b, _ := idb.NewPair(ida.Public())
+		if err := b.AcceptKEM(swap(take(t, a))); err != nil {
+			t.Fatal(err)
+		}
+		n, ct, _ := a.Seal("dm", []byte("hi"))
+		if _, err := b.Open("dm", n, ct); err == nil {
+			t.Fatalf("decrypted without the sender's %s secret", name)
+		}
 	}
 
-	// Someone who could break X25519 (and so knows its secret) still needs
-	// the ML-KEM secret: the chain is not derivable from X25519 alone.
+	// Someone who could break X25519 and one of the two KEMs still needs the
+	// third secret: the chain is not derivable without it.
 	c, _ := ida.NewPair(idb.Public())
-	kem := c.TakeKEM()
+	kem := take(t, c)
 	shared, _ := ida.kx.ECDH(mustPub(t, idb.Public().KX))
-	guess, _ := pairChain(shared, make([]byte, 32), ida.Public(), idb.Public(), kem)
-	if bytes.Equal(guess, c.send.ck[:]) {
-		t.Fatal("chain key does not depend on the ML-KEM secret")
+	k1, _ := idb.dk.Decapsulate(kem.ML)
+	k2, _ := idb.fk.Decapsulate(kem.Frodo)
+	real, _ := pairChain(shared, k1, k2, ida.Public(), idb.Public(), kem.ML, kem.Frodo)
+	if !bytes.Equal(real, c.send.ck[:]) {
+		t.Fatal("test setup: recomputed chain differs")
+	}
+	for _, guess := range [][2][]byte{{make([]byte, 32), k2}, {k1, make([]byte, 24)}} {
+		g, _ := pairChain(shared, guess[0], guess[1], ida.Public(), idb.Public(), kem.ML, kem.Frodo)
+		if bytes.Equal(g, real) {
+			t.Fatal("chain key does not depend on every KEM secret")
+		}
+	}
+	if g, _ := pairChain(make([]byte, 32), k1, k2, ida.Public(), idb.Public(), kem.ML, kem.Frodo); bytes.Equal(g, real) {
+		t.Fatal("chain key does not depend on the X25519 secret")
 	}
 }
 
@@ -215,7 +255,7 @@ func TestPairMismatchedKeysFail(t *testing.T) {
 	ida, idb, server := mustID(t), mustID(t), mustID(t)
 	aliceToFake, _ := ida.NewPair(server.Public())
 	bobFromAlice, _ := idb.NewPair(ida.Public())
-	bobFromAlice.AcceptKEM(aliceToFake.TakeKEM())
+	bobFromAlice.AcceptKEM(take(t, aliceToFake))
 	n, ct, _ := aliceToFake.Seal("dm", []byte("hi"))
 	if _, err := bobFromAlice.Open("dm", n, ct); err == nil {
 		t.Fatal("decrypted across substituted keys")
@@ -223,11 +263,23 @@ func TestPairMismatchedKeysFail(t *testing.T) {
 	if SafetyNumber("bob", server.Public()) == SafetyNumber("bob", idb.Public()) {
 		t.Fatal("substituted key has the same safety number")
 	}
-	// Swapping only the ML-KEM key also changes the number.
-	swapped := idb.Public()
-	swapped.EK = server.Public().EK
-	if SafetyNumber("bob", swapped) == SafetyNumber("bob", idb.Public()) {
-		t.Fatal("safety number ignores the ML-KEM key")
+	// Swapping any single key also changes the number.
+	for name, swap := range map[string]func(p *PublicKeys){
+		"X25519":   func(p *PublicKeys) { p.KX = server.Public().KX },
+		"Ed25519":  func(p *PublicKeys) { p.SK = server.Public().SK },
+		"ML-KEM":   func(p *PublicKeys) { p.EK = server.Public().EK },
+		"FrodoKEM": func(p *PublicKeys) { p.FK = server.Public().FK },
+		"ML-DSA":   func(p *PublicKeys) { p.QK = server.Public().QK },
+	} {
+		swapped := idb.Public()
+		swap(&swapped)
+		swapped.setDigest()
+		if SafetyNumber("bob", swapped) == SafetyNumber("bob", idb.Public()) {
+			t.Fatalf("safety number ignores the %s key", name)
+		}
+		if swapped.Equal(idb.Public()) {
+			t.Fatalf("Equal ignores the %s key", name)
+		}
 	}
 }
 
@@ -266,26 +318,36 @@ func TestPadding(t *testing.T) {
 
 func TestParsePublicKeys(t *testing.T) {
 	id := mustID(t)
-	kx, sk, ek := id.Public().Encode()
-	p, err := ParsePublicKeys(kx, sk, ek)
-	if err != nil || !p.Equal(id.Public()) {
+	e := id.Public().Encode()
+	p, err := ParsePublicKeys(e)
+	if err != nil || !p.Equal(id.Public()) || !bytes.Equal(p.Digest(), id.Public().Digest()) {
 		t.Fatalf("round trip: %v", err)
 	}
 	// An ML-KEM key whose coefficients are not reduced (all bits set) is not
 	// a valid FIPS 203 encoding.
 	unreduced := Encode(bytes.Repeat([]byte{0xff}, EKLen))
-	for _, c := range [][3]string{
-		{"", sk, ek}, {kx, "", ek}, {kx, sk, ""}, {"!!", sk, ek},
-		{kx, Encode(make([]byte, 31)), ek}, {Encode(make([]byte, 64)), sk, ek},
-		{kx, sk, Encode(make([]byte, EKLen-1))}, {kx, sk, Encode(make([]byte, EKLen+1))}, {kx, sk, unreduced},
+	set := func(f func(*EncodedKeys)) EncodedKeys { c := e; f(&c); return c }
+	for _, c := range []EncodedKeys{
+		set(func(c *EncodedKeys) { c.KX = "" }), set(func(c *EncodedKeys) { c.SK = "" }),
+		set(func(c *EncodedKeys) { c.EK = "" }), set(func(c *EncodedKeys) { c.FK = "" }),
+		set(func(c *EncodedKeys) { c.QK = "" }), set(func(c *EncodedKeys) { c.KX = "!!" }),
+		set(func(c *EncodedKeys) { c.SK = Encode(make([]byte, 31)) }),
+		set(func(c *EncodedKeys) { c.KX = Encode(make([]byte, 64)) }),
+		set(func(c *EncodedKeys) { c.EK = Encode(make([]byte, EKLen-1)) }),
+		set(func(c *EncodedKeys) { c.EK = Encode(make([]byte, EKLen+1)) }),
+		set(func(c *EncodedKeys) { c.EK = unreduced }),
+		set(func(c *EncodedKeys) { c.FK = Encode(make([]byte, FKLen-1)) }),
+		set(func(c *EncodedKeys) { c.FK = Encode(make([]byte, FKLen+1)) }),
+		set(func(c *EncodedKeys) { c.QK = Encode(make([]byte, QKLen-1)) }),
+		set(func(c *EncodedKeys) { c.QK = Encode(make([]byte, QKLen+1)) }),
 	} {
-		if _, err := ParsePublicKeys(c[0], c[1], c[2]); err == nil {
-			t.Fatalf("accepted %.20q %.20q %.20q", c[0], c[1], c[2])
+		if _, err := ParsePublicKeys(c); err == nil {
+			t.Fatalf("accepted %.20q %.20q %.20q %.20q %.20q", c.KX, c.SK, c.EK, c.FK, c.QK)
 		}
 	}
 	// A low-order X25519 point yields an all-zero secret and is refused.
-	zero := Encode(make([]byte, 32))
-	if p, err := ParsePublicKeys(zero, sk, ek); err == nil {
+	zero := set(func(c *EncodedKeys) { c.KX = Encode(make([]byte, 32)) })
+	if p, err := ParsePublicKeys(zero); err == nil {
 		if _, err := id.NewPair(p); err == nil {
 			t.Fatal("low-order key accepted for a channel")
 		}
@@ -309,10 +371,17 @@ func TestRoomFlow(t *testing.T) {
 	if rs.CheckProof("alice", idb.Public(), proof) || rs.CheckProof("bob", ida.Public(), proof) {
 		t.Fatal("proof not bound to member")
 	}
-	otherEK := ida.Public()
-	otherEK.EK = idb.Public().EK
-	if rs.CheckProof("alice", otherEK, proof) {
-		t.Fatal("proof not bound to the ML-KEM key")
+	for name, swap := range map[string]func(p *PublicKeys){
+		"ML-KEM":   func(p *PublicKeys) { p.EK = idb.Public().EK },
+		"FrodoKEM": func(p *PublicKeys) { p.FK = idb.Public().FK },
+		"ML-DSA":   func(p *PublicKeys) { p.QK = idb.Public().QK },
+	} {
+		other := ida.Public()
+		swap(&other)
+		other.setDigest()
+		if rs.CheckProof("alice", other, proof) {
+			t.Fatalf("proof not bound to the %s key", name)
+		}
 	}
 	if DeriveRoom("#team", "wrong").CheckProof("alice", ida.Public(), proof) {
 		t.Fatal("proof checks with the wrong password")
@@ -326,36 +395,69 @@ func TestRoomFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kid, n, ct, sig, _ := send.Seal(ida, []byte("hello room"))
-	if n != 3 {
-		t.Fatalf("counter %d", n)
+	m, _ := send.Seal(ida, []byte("hello room"))
+	if m.N != 3 || len(m.QSig) != QSigLen {
+		t.Fatalf("counter %d", m.N)
 	}
-	if got, err := recv.Open(kid, n, ct, sig); err != nil || string(got) != "hello room" {
+	if got, err := recv.Open(m); err != nil || string(got) != "hello room" {
 		t.Fatalf("open: %q %v", got, err)
 	}
 
-	// Forged signature, wrong key ID, other room, other sender: refused.
-	kid, n, ct, sig, _ = send.Seal(ida, []byte("x"))
-	badSig := append([]byte{}, sig...)
-	badSig[0] ^= 1
-	if _, err := recv.Open(kid, n, ct, badSig); err == nil {
-		t.Fatal("bad signature accepted")
-	}
-	if _, err := recv.Open(kid+1, n, ct, sig); err == nil {
-		t.Fatal("wrong key id accepted")
+	// Forged or missing signatures, wrong key ID, other room: refused.
+	m, _ = send.Seal(ida, []byte("x"))
+	flip := func(b []byte) []byte { c := append([]byte{}, b...); c[0] ^= 1; return c }
+	for name, bad := range map[string]RoomMessage{
+		"Ed25519 signature": {KID: m.KID, N: m.N, CT: m.CT, Sig: flip(m.Sig), QSig: m.QSig},
+		"ML-DSA signature":  {KID: m.KID, N: m.N, CT: m.CT, Sig: m.Sig, QSig: flip(m.QSig)},
+		"no ML-DSA":         {KID: m.KID, N: m.N, CT: m.CT, Sig: m.Sig},
+		"no Ed25519":        {KID: m.KID, N: m.N, CT: m.CT, QSig: m.QSig},
+		"key id":            {KID: m.KID + 1, N: m.N, CT: m.CT, Sig: m.Sig, QSig: m.QSig},
+	} {
+		if _, err := recv.Open(bad); err == nil {
+			t.Fatalf("bad %s accepted", name)
+		}
 	}
 	other, _ := NewReceiver("#elsewhere", ida.Public(), send.Key())
-	if _, err := other.Open(kid, n, ct, sig); err == nil {
+	if _, err := other.Open(m); err == nil {
 		t.Fatal("message accepted in another room")
 	}
 	// Bob holds alice's chain key, so he could compute the ciphertext, but
-	// without alice's signing key the message is refused.
+	// without alice's signing keys the message is refused, even if he could
+	// forge one of her two signatures.
+	// The impostor encrypts exactly as alice would (her keys in the AAD) but
+	// signs with bob's keys.
 	impostor := &Sender{room: "#team", kid: send.kid, c: send.c}
-	ikid, in, ict, isig, _ := impostor.Seal(idb, []byte("I am alice"))
-	if _, err := recv.Open(ikid, in, ict, isig); err == nil {
+	asAlice := &Identity{sk: idb.sk, qk: idb.qk, pub: ida.Public()}
+	forged, _ := impostor.Seal(asAlice, []byte("I am alice"))
+	if _, err := recv.Open(forged); err == nil {
 		t.Fatal("member forged a message from another member")
 	}
-	if got, err := recv.Open(kid, n, ct, sig); err != nil || string(got) != "x" {
+	in := roomSigInput("#team", forged.KID, forged.N, forged.CT)
+	withEd := forged
+	withEd.Sig = ed25519.Sign(ida.sk, in) // Ed25519 broken, ML-DSA not
+	withQ := forged
+	withQ.QSig = make([]byte, QSigLen) // ML-DSA broken, Ed25519 not
+	mldsa65.SignTo(ida.qk, in, []byte(labelRoomCtx), true, withQ.QSig)
+	for _, f := range []RoomMessage{withEd, withQ} {
+		if _, err := recv.Open(f); err == nil {
+			t.Fatal("message with only one genuine signature accepted")
+		}
+	}
+	// Both genuine: accepted (shows the two checks above failed for the
+	// right reason).
+	both := withEd
+	both.QSig = withQ.QSig
+	if got, err := recv.Open(both); err != nil || string(got) != "I am alice" {
+		t.Fatalf("message with both signatures: %q %v", got, err)
+	}
+	// The ML-DSA signature is bound to QuietRoom's context string.
+	wrongCtx := m
+	wrongCtx.QSig = make([]byte, QSigLen)
+	mldsa65.SignTo(ida.qk, roomSigInput("#team", m.KID, m.N, m.CT), nil, true, wrongCtx.QSig)
+	if _, err := recv.Open(wrongCtx); err == nil {
+		t.Fatal("ML-DSA signature without the context string accepted")
+	}
+	if got, err := recv.Open(m); err != nil || string(got) != "x" {
 		t.Fatalf("genuine message after forgeries: %q %v", got, err)
 	}
 }
@@ -416,8 +518,8 @@ func TestFileStream(t *testing.T) {
 func TestRoomStartKey(t *testing.T) {
 	ida := mustID(t)
 	send, _ := NewSender("#team")
-	kid0, n0, ct0, sig0, _ := send.Seal(ida, []byte("hi, just joined"))
-	kid1, n1, ct1, sig1, _ := send.Seal(ida, []byte("anyone here?"))
+	m0, _ := send.Seal(ida, []byte("hi, just joined"))
+	m1, _ := send.Seal(ida, []byte("anyone here?"))
 
 	start, ok := send.StartKey()
 	if !ok || start.N != 0 || start.KID != send.Key().KID {
@@ -425,17 +527,16 @@ func TestRoomStartKey(t *testing.T) {
 	}
 	early, _ := NewReceiver("#team", ida.Public(), start)
 	for _, m := range []struct {
-		kid, n  uint32
-		ct, sig []byte
-		want    string
-	}{{kid0, n0, ct0, sig0, "hi, just joined"}, {kid1, n1, ct1, sig1, "anyone here?"}} {
-		if got, err := early.Open(m.kid, m.n, m.ct, m.sig); err != nil || string(got) != m.want {
+		msg  RoomMessage
+		want string
+	}{{m0, "hi, just joined"}, {m1, "anyone here?"}} {
+		if got, err := early.Open(m.msg); err != nil || string(got) != m.want {
 			t.Fatalf("existing member: %q %v", got, err)
 		}
 	}
 
 	late, _ := NewReceiver("#team", ida.Public(), send.Key())
-	if _, err := late.Open(kid0, n0, ct0, sig0); err == nil {
+	if _, err := late.Open(m0); err == nil {
 		t.Fatal("newcomer read a message from before they joined")
 	}
 

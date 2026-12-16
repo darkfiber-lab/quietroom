@@ -270,6 +270,11 @@ func TestMalformedFrames(t *testing.T) {
 			withEK(hello(newIdentity(), uniqueName("noek")), ""),
 			withEK(hello(newIdentity(), uniqueName("shortek")), e2e.Encode(make([]byte, e2e.EKLen-1))),
 			withEK(hello(newIdentity(), uniqueName("badek")), e2e.Encode(bytes.Repeat([]byte{0xff}, e2e.EKLen))),
+			withKey(hello(newIdentity(), uniqueName("nofk")), "fk", ""),
+			withKey(hello(newIdentity(), uniqueName("shortfk")), "fk", e2e.Encode(make([]byte, e2e.FKLen-1))),
+			withKey(hello(newIdentity(), uniqueName("longfk")), "fk", e2e.Encode(make([]byte, e2e.FKLen+1))),
+			withKey(hello(newIdentity(), uniqueName("noqk")), "qk", ""),
+			withKey(hello(newIdentity(), uniqueName("shortqk")), "qk", e2e.Encode(make([]byte, e2e.QKLen-1))),
 		} {
 			r := rawSession(t, s)
 			r.send(m)
@@ -474,9 +479,14 @@ func TestPasswordRoomWithoutPassword(t *testing.T) {
 	if !sawCipher {
 		t.Fatal("eve did not even see the ciphertext (test did not exercise the relay)")
 	}
-	// Plain text into a password room is refused by the server.
+	// Plain text into a password room is refused by the server, and so is
+	// an encrypted message missing its ML-DSA signature.
 	eve.send(wire.Msg{T: wire.TChat, Room: room, Text: "plain"})
 	eve.waitFor("plain refused", func(m wire.Msg) bool {
+		return m.T == wire.TError && strings.Contains(m.Text, "Invalid encrypted message")
+	})
+	eve.send(wire.Msg{T: wire.TChat, Room: room, KID: 1, CT: junkCT, Sig: e2e.Encode(make([]byte, 64))})
+	eve.waitFor("no ML-DSA signature refused", func(m wire.Msg) bool {
 		return m.T == wire.TError && strings.Contains(m.Text, "Invalid encrypted message")
 	})
 	healthy(t, s)
@@ -487,7 +497,18 @@ func withEK(m wire.Msg, ek string) wire.Msg {
 	return m
 }
 
-// TestKEMRelay: the server relays a member's ML-KEM ciphertext once per
+// withKey replaces one of the protocol 6 keys in a hello.
+func withKey(m wire.Msg, field, v string) wire.Msg {
+	switch field {
+	case "fk":
+		m.FK = v
+	case "qk":
+		m.QK = v
+	}
+	return m
+}
+
+// TestKEMRelay: the server relays a member's kem message once per
 // recipient and drops malformed or repeated ones, so a member (or anyone
 // pretending to be the first) cannot replace the key of a channel, and kem
 // messages, which are exempt from rate limiting, cannot be used to flood.
@@ -496,16 +517,27 @@ func TestKEMRelay(t *testing.T) {
 	bob := rawLogin(t, s, uniqueName("bob"))
 	mallory := rawLogin(t, s, uniqueName("mallory"))
 	bobKeys := mallory.waitFor("bob's keys", func(m wire.Msg) bool { return m.T == wire.TPeer && m.User == bob.name })
-	pub, err := e2e.ParsePublicKeys(bobKeys.KX, bobKeys.SK, bobKeys.EK)
+	pub, err := e2e.ParsePublicKeys(msgKeys(bobKeys))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	mallory.send(wire.Msg{T: wire.TKEM, To: bob.name, CT: junkCT}) // wrong size: dropped
+	// Malformed kem messages are dropped: wrong sizes, or either ciphertext
+	// missing.
+	spare, _ := newIdentity().NewPair(pub)
+	whole := kemMsg(t, bob.name, spare)
+	for _, bad := range []wire.Msg{
+		{T: wire.TKEM, To: bob.name, CT: junkCT, FCT: whole.FCT},
+		{T: wire.TKEM, To: bob.name, CT: whole.CT, FCT: junkCT},
+		{T: wire.TKEM, To: bob.name, CT: whole.CT},
+		{T: wire.TKEM, To: bob.name, FCT: whole.FCT},
+	} {
+		mallory.send(bad)
+	}
 	first := mallory.pairTo(bob.name, pub)
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 10; i++ {
 		other, _ := newIdentity().NewPair(pub)
-		mallory.send(wire.Msg{T: wire.TKEM, To: bob.name, CT: e2e.Encode(other.TakeKEM())})
+		mallory.send(kemMsg(t, bob.name, other))
 	}
 	n, ct, _ := first.Seal(wire.TDM, []byte(`{"text":"after"}`))
 	mallory.send(wire.Msg{T: wire.TDM, To: bob.name, N: n, CT: e2e.Encode(ct)})

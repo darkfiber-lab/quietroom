@@ -132,8 +132,8 @@ func newIdentity() *e2e.Identity {
 
 // hello is a well-formed login with session keys.
 func hello(id *e2e.Identity, name string) wire.Msg {
-	kx, sk, ek := id.Public().Encode()
-	return wire.Msg{T: wire.THello, V: wire.Version, User: name, KX: kx, SK: sk, EK: ek}
+	k := id.Public().Encode()
+	return wire.Msg{T: wire.THello, V: wire.Version, User: name, KX: k.KX, SK: k.SK, EK: k.EK, FK: k.FK, QK: k.QK}
 }
 
 // rawSession opens a TLS session with the valid access key, without login.
@@ -162,15 +162,31 @@ func rawLogin(t *testing.T, s *testserver.Server, name string) *raw {
 }
 
 // pairTo opens a pairwise channel to another member, as a genuine client
-// does: our ML-KEM ciphertext goes out ahead of the first message.
+// does: our ML-KEM and FrodoKEM ciphertexts go out ahead of the first
+// message.
 func (r *raw) pairTo(to string, pub e2e.PublicKeys) *e2e.Pair {
 	r.t.Helper()
 	pair, err := r.id.NewPair(pub)
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	r.send(wire.Msg{T: wire.TKEM, To: to, CT: e2e.Encode(pair.TakeKEM())})
+	r.send(kemMsg(r.t, to, pair))
 	return pair
+}
+
+// kemMsg is the kem message opening pair, addressed to member to.
+func kemMsg(t *testing.T, to string, pair *e2e.Pair) wire.Msg {
+	t.Helper()
+	k, err := pair.TakeKEM()
+	if err != nil || k == nil {
+		t.Fatalf("TakeKEM: %v", err)
+	}
+	return wire.Msg{T: wire.TKEM, To: to, CT: e2e.Encode(k.ML), FCT: e2e.Encode(k.Frodo)}
+}
+
+// msgKeys returns the session keys carried by a peer or joined message.
+func msgKeys(m wire.Msg) e2e.EncodedKeys {
+	return e2e.EncodedKeys{KX: m.KX, SK: m.SK, EK: m.EK, FK: m.FK, QK: m.QK}
 }
 
 func mustMsg(m wire.Msg) []byte {

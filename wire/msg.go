@@ -86,7 +86,7 @@ const (
 	TPeer        = "peer"
 	TRoomHello   = "rhello"
 	TRoomKey     = "rkey"
-	TKEM         = "kem" // ML-KEM ciphertext opening a pairwise channel (protocol 5)
+	TKEM         = "kem" // ML-KEM and FrodoKEM ciphertexts opening a pairwise channel (protocol 6)
 )
 
 // Error codes (Msg.Code) the client may act on.
@@ -110,6 +110,8 @@ const (
 	MaxCipherText = (32*1024 + 16 + 2) / 3 * 4
 	MaxKeyField   = 44 // base64 of a 32-byte key
 	MaxSigField   = 88 // base64 of a 64-byte signature
+	// MaxQSigField is the base64 length of an ML-DSA-65 signature (3309 bytes).
+	MaxQSigField = (3309 + 2) / 3 * 4
 )
 
 // Flow control for file transfers. The recipient grants credit in bytes; the
@@ -141,14 +143,18 @@ type Msg struct {
 	Bytes   int64  `json:"bytes,omitempty"`
 	Locked  bool   `json:"locked,omitempty"` // joined: an end-to-end encrypted room
 
-	// End-to-end encryption (protocol 5), all base64 except the counters.
+	// End-to-end encryption (protocol 6), all base64 except the counters.
 	KX    string `json:"kx,omitempty"`    // X25519 session key
 	SK    string `json:"sk,omitempty"`    // Ed25519 session key
 	EK    string `json:"ek,omitempty"`    // ML-KEM-768 session key
+	FK    string `json:"fk,omitempty"`    // FrodoKEM-976 session key
+	QK    string `json:"qk,omitempty"`    // ML-DSA-65 session key
 	N     uint32 `json:"n,omitempty"`     // message counter
 	KID   uint32 `json:"kid,omitempty"`   // room sender key ID
-	CT    string `json:"ct,omitempty"`    // ciphertext
-	Sig   string `json:"sig,omitempty"`   // room message signature
+	CT    string `json:"ct,omitempty"`    // ciphertext (kem: the ML-KEM one)
+	FCT   string `json:"fct,omitempty"`   // kem: the FrodoKEM ciphertext
+	Sig   string `json:"sig,omitempty"`   // room message signature (Ed25519)
+	QSig  string `json:"qsig,omitempty"`  // room message signature (ML-DSA-65)
 	Proof string `json:"proof,omitempty"` // knowledge of the room password
 	VF    string `json:"vf,omitempty"`    // room verifier
 }

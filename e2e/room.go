@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -59,9 +60,10 @@ func DeriveRoom(room, password string) RoomSecret {
 }
 
 // Proof shows other members that the holder of these session keys knows the
-// room password. It binds the room, the member's name and both session keys.
+// room password. It binds the room, the member's name and all session keys
+// (through their digest).
 func (r RoomSecret) Proof(user string, pub PublicKeys) []byte {
-	return hmacSHA256(r.auth, pack([]byte(labelProof), []byte(r.room), []byte(strings.ToLower(user)), pub.KX, pub.SK, pub.EK))
+	return hmacSHA256(r.auth, pack([]byte(labelProof), []byte(r.room), []byte(strings.ToLower(user)), pub.Digest()))
 }
 
 // CheckProof verifies another member's proof.
@@ -147,29 +149,43 @@ func roomSigInput(room string, kid, n uint32, ct []byte) []byte {
 	return pack([]byte(labelRoomSig), []byte(room), u32(kid), u32(n), ct)
 }
 
-// Seal encrypts a room message and signs it with our session key, so other
-// members, who all hold our chain key, still cannot forge messages from us.
-func (s *Sender) Seal(id *Identity, plain []byte) (kid, n uint32, ct, sig []byte, err error) {
+// RoomMessage is a sealed room message as it goes on the wire.
+type RoomMessage struct {
+	KID, N uint32
+	CT     []byte
+	Sig    []byte // Ed25519
+	QSig   []byte // ML-DSA-65
+}
+
+// Seal encrypts a room message and signs it with both our session signing
+// keys (Ed25519 and ML-DSA-65), so other members, who all hold our chain
+// key, still cannot forge messages from us unless both schemes are broken.
+func (s *Sender) Seal(id *Identity, plain []byte) (RoomMessage, error) {
 	padded, err := pad(plain)
 	if err != nil {
-		return 0, 0, nil, nil, err
+		return RoomMessage{}, err
 	}
 	mk, n, err := s.c.next()
 	if err != nil {
-		return 0, 0, nil, nil, err
+		return RoomMessage{}, err
 	}
 	if s.c.n >= StartWindow {
 		s.forgetStart()
 	}
-	ct = sealOnce(mk, padded, roomAAD(s.room, id.pub, s.kid, n))
-	sig = ed25519.Sign(id.sk, roomSigInput(s.room, s.kid, n, ct))
-	return s.kid, n, ct, sig, nil
+	ct := sealOnce(mk, padded, roomAAD(s.room, id.pub, s.kid, n))
+	in := roomSigInput(s.room, s.kid, n, ct)
+	qsig := make([]byte, QSigLen)
+	if err := mldsa65.SignTo(id.qk, in, []byte(labelRoomCtx), true, qsig); err != nil {
+		return RoomMessage{}, err
+	}
+	return RoomMessage{KID: s.kid, N: n, CT: ct, Sig: ed25519.Sign(id.sk, in), QSig: qsig}, nil
 }
 
 // Receiver holds another member's sending chain in one room.
 type Receiver struct {
 	room string
 	from PublicKeys
+	qk   *mldsa65.PublicKey
 	kid  uint32
 	r    recvChain
 }
@@ -179,7 +195,11 @@ func NewReceiver(room string, from PublicKeys, k SenderKey) (*Receiver, error) {
 	if len(k.CK) != KeyLen {
 		return nil, errors.New("invalid sender key")
 	}
-	rc := &Receiver{room: room, from: from, kid: k.KID}
+	qk := new(mldsa65.PublicKey)
+	if err := qk.UnmarshalBinary(from.QK); err != nil {
+		return nil, ErrKey
+	}
+	rc := &Receiver{room: room, from: from, qk: qk, kid: k.KID}
 	copy(rc.r.ck[:], k.CK)
 	rc.r.n = k.N
 	return rc, nil
@@ -188,12 +208,15 @@ func NewReceiver(room string, from PublicKeys, k SenderKey) (*Receiver, error) {
 // KID returns the key ID this receiver decrypts.
 func (rc *Receiver) KID() uint32 { return rc.kid }
 
-// Open checks the signature and decrypts a room message.
-func (rc *Receiver) Open(kid, n uint32, ct, sig []byte) ([]byte, error) {
-	if kid != rc.kid {
+// Open checks both signatures and decrypts a room message. A message is
+// accepted only if the Ed25519 and the ML-DSA-65 signature both verify.
+func (rc *Receiver) Open(m RoomMessage) ([]byte, error) {
+	kid, n, ct := m.KID, m.N, m.CT
+	if kid != rc.kid || len(m.Sig) != ed25519.SignatureSize || len(m.QSig) != QSigLen {
 		return nil, ErrDecrypt
 	}
-	if len(sig) != ed25519.SignatureSize || !ed25519.Verify(rc.from.SK, roomSigInput(rc.room, kid, n, ct), sig) {
+	in := roomSigInput(rc.room, kid, n, ct)
+	if !ed25519.Verify(rc.from.SK, in, m.Sig) || !mldsa65.Verify(rc.qk, in, []byte(labelRoomCtx), m.QSig) {
 		return nil, ErrDecrypt
 	}
 	mk, commit, err := rc.r.key(n)
