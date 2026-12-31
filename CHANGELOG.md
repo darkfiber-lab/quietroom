@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [6.1.0] - 2026-12-31
 
 Compatible with 6.0.0 servers and clients. After the server update, distribute the new access file as usual.
 
