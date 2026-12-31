@@ -48,6 +48,7 @@ def on_presence(e, u, r):
 conn.on_presence(on_presence)
 conn.connect()
 say("CONNECTED")
+say("TLS-GROUP " + str(conn._sock.group() if hasattr(conn._sock, "group") else None))
 
 conn.join_room("#py")
 conn.list_users()

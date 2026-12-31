@@ -31,9 +31,9 @@ an attacker:
 | DM / file / room-key channels | X25519 + ML-KEM-768 | members | None: ML-KEM still holds. DMs carry no signatures; they are authenticated by the channel keys. |
 | Safety numbers, room proofs, room salts | SHA-512, HMAC, Argon2id | n/a | None (symmetric / hash-based). |
 | **Room-message signatures** | Ed25519 | members | **Another member who knows the room password could forge messages that appear to come from someone else.** The server alone cannot do this, because it has no chain keys. |
-| Access key (TLS client certificate) | ECDSA P-256 | only access-file holders | Small. A stranger is dropped at the gate before TLS starts; the gate token is an HMAC keyed by the *private* access key, so it needs no public key and is post-quantum safe. The certificate never reaches outsiders (TLS 1.3 encrypts it), so they have no public key to attack. |
-| Server certificate | ECDSA P-256 | only access-file holders | An access holder who can also intercept the network could impersonate the server to other users. That gives them what a malicious server has: the lobby (which they can read anyway) and metadata. E2E content stays protected. |
-| TLS key exchange | X25519MLKEM768 | n/a | None: hybrid. |
+| Access key (TLS client certificate) | ECDSA P-384 (P-256 until 6.0.0) | only access-file holders | Small. A stranger is dropped at the gate before TLS starts; the gate token is an HMAC keyed by the *private* access key, so it needs no public key and is post-quantum safe. The certificate never reaches outsiders (TLS 1.3 encrypts it), so they have no public key to attack. |
+| Server certificate | ECDSA P-384 (P-256 until 6.0.0) | only access-file holders | An access holder who can also intercept the network could impersonate the server to other users. That gives them what a malicious server has: the lobby (which they can read anyway) and metadata. E2E content stays protected. |
+| TLS key exchange | X25519MLKEM768 or SecP384r1MLKEM1024; P-384 alone for clients without ML-KEM | n/a | None for the hybrids. The P-384 fallback is classical: recorded lobby and open-room traffic of such a client would be exposed if P-384 were broken. |
 
 So the hybrid-signature work closes one specific gap: forgery inside a
 password room by another password holder. It is worth doing in the same

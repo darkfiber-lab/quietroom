@@ -51,6 +51,8 @@ python3 -c "import quietroom_connector as q; print(q._CRYPTO_ERROR or 'ok')"
 
 Python 3.11 or higher, and a QuietRoom 6 server. `quietroom_access.pem` must be copied from the server to the working directory. It is secret (it contains the access key) and is replaced every time the server restarts.
 
+The connection's TLS key exchange is post-quantum (X25519MLKEM768) when Python's OpenSSL is 3.5 or later; with an older OpenSSL it falls back to P-384, which the server still accepts. Check with `python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"`. End-to-end encrypted content (DMs, files, password rooms) is post-quantum either way.
+
 ---
 
 ## Quick start

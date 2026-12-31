@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+Compatible with 6.0.0 servers and clients. After the server update, distribute the new access file as usual.
+
+### Changed
+- **P-384 certificates** — the server certificate and the access key are ECDSA P-384 instead of P-256, following NIST's deprecation of elliptic curves below 384 bits.
+- **TLS key exchange** — the server accepts only the post-quantum hybrids X25519MLKEM768 and SecP384r1MLKEM1024, with P-384 alone as the fallback for TLS libraries without ML-KEM. X25519 and P-256 on their own are refused. The CLI and GUI use X25519MLKEM768.
+- **Python connector** — on Python 3.15 or later it offers the same groups, hybrids first; it needs OpenSSL 3.5 or later for the hybrids and falls back to P-384 otherwise.
+
+---
+
 ## [6.0.0] - 2026-12-16
 
 Protocol 6: not compatible with 5.x servers and clients. Update the server and every client (CLI, GUI, Python connector) together.

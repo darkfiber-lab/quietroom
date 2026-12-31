@@ -156,6 +156,7 @@ func (a *Access) TLSConfig() *tls.Config {
 	pinned := a.ServerCert.Raw
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,
+		CurvePreferences:   wire.TLSGroups,
 		Certificates:       []tls.Certificate{a.Cert},
 		ServerName:         wire.GateToken(a.GateKey, time.Now()),
 		InsecureSkipVerify: true, // replaced by the exact pin below

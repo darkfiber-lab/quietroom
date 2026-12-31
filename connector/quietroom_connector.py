@@ -251,6 +251,27 @@ def _load_access_bundle(path: str) -> tuple[bytes, str, bytes]:
     return ssl.PEM_cert_to_DER_cert(certs[0]), certs[1] + key, _gate_key(_pem_body(key))
 
 
+# TLS 1.3 key exchanges, as the server accepts them: the post-quantum hybrids,
+# then P-384 alone. X25519 and P-256 on their own are refused by the server.
+_TLS_GROUPS_PQ = "X25519MLKEM768:SecP384r1MLKEM1024:secp384r1"
+_TLS_GROUPS_CLASSICAL = "secp384r1"
+
+
+def _set_tls_groups(ctx: ssl.SSLContext) -> None:
+    """Offer the server's groups, hybrids first.
+
+    Needs Python 3.15 (SSLContext.set_groups). OpenSSL before 3.5 has no
+    ML-KEM, so it gets P-384 only. Older Pythons keep OpenSSL's defaults;
+    the server then picks the hybrid if OpenSSL offers it, else P-384.
+    """
+    if not hasattr(ctx, "set_groups"):
+        return
+    try:
+        ctx.set_groups(_TLS_GROUPS_PQ)
+    except ssl.SSLError:
+        ctx.set_groups(_TLS_GROUPS_CLASSICAL)
+
+
 def _load_client_cert(ctx: ssl.SSLContext, cert_and_key_pem: str):
     """
     ssl.SSLContext.load_cert_chain only accepts file paths, so the access
@@ -1145,6 +1166,7 @@ class QuietRoomConnector:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE  # manual pinning below
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        _set_tls_groups(ctx)
         _load_client_cert(ctx, self._access_pem)  # master access key (mutual TLS)
 
         raw = socket.create_connection(
@@ -1169,7 +1191,8 @@ class QuietRoomConnector:
                 "Server certificate does not match the access file — either the server was "
                 "restarted (get the new file) or the connection is being intercepted (possible MITM)"
             )
-        log.debug("TLS established and certificate pinned")
+        group = tls_sock.group() if hasattr(tls_sock, "group") else None
+        log.debug("TLS established (key exchange %s) and certificate pinned", group or "unknown")
         return tls_sock
 
     # ------------------------------------------------------------------

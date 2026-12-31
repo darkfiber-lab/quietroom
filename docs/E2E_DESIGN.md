@@ -44,7 +44,7 @@ Out of scope, by design or by nature:
 - **Compromised devices.** A member's computer that is compromised exposes
   what that member can read.
 - **Classical certificates.** The access key and the server certificate are
-  ECDSA P-256, not post-quantum (Go's TLS cannot use ML-DSA certificates
+  ECDSA P-384, not post-quantum (Go's TLS cannot use ML-DSA certificates
   yet). Strangers never see either public key: the server drops a
   connection before TLS unless its gate token, an HMAC keyed by the private
   access key, is valid, and TLS 1.3 encrypts the certificates. So breaking
