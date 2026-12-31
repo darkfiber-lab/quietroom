@@ -82,6 +82,15 @@ func TestPythonConnector(t *testing.T) {
 	}
 
 	expect("CONNECTED")
+	// The server accepts the ML-KEM hybrids and P-384 only. Which one the
+	// connector gets depends on its OpenSSL (ML-KEM needs 3.5) and Python
+	// (group() needs 3.15, older ones print None).
+	switch g := strings.TrimPrefix(expect("TLS-GROUP "), "TLS-GROUP "); g {
+	case "X25519MLKEM768", "SecP384r1MLKEM1024", "secp384r1", "None":
+		t.Logf("connector key exchange: %s", g)
+	default:
+		t.Errorf("connector negotiated %q, want an ML-KEM hybrid or P-384", g)
+	}
 	alice.Wait("pybot joins #py", wait, func(e client.Event) bool { return e.Kind == client.EvJoined && e.User == "pybot" && e.Room == "#py" })
 	expect("USERS OK")
 	alice.Wait("lobby message", wait, chatFrom("pybot", "hello from python"))

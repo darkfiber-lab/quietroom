@@ -197,11 +197,12 @@ Usernames are 1–32 letters, digits, `_`, `-` or `.` (no spaces), and unique re
 
 1. **TLS 1.3 only**
    - Ephemeral key exchange per connection: forward secrecy
-   - The server generates a new certificate (ECDSA P-256, random name) on every start; its private key is kept in memory only
+   - Key exchange is the post-quantum hybrid X25519MLKEM768 (or SecP384r1MLKEM1024); clients whose TLS library has no ML-KEM fall back to P-384. X25519 or P-256 alone are refused
+   - The server generates a new certificate (ECDSA P-384, random name) on every start; its private key is kept in memory only
    - The certificate is part of `quietroom_access.pem`; clients pin it exactly, preventing man-in-the-middle attacks
 
 2. **Access Key (mutual TLS)**
-   - Server generates a master access key (ECDSA P-256) on every startup, stored in `quietroom_access.pem`
+   - Server generates a master access key (ECDSA P-384) on every startup, stored in `quietroom_access.pem`
    - Every client must present this key during the TLS handshake; connections without it are refused before any QuietRoom protocol code runs
    - Rejected connections are recorded in the security log
    - A server restart rotates the key and revokes all previously distributed access files

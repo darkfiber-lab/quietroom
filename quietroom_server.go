@@ -390,7 +390,7 @@ func randomSerial() (*big.Int, error) {
 func generateSessionKeys() (*sessionKeys, error) {
 	now := time.Now()
 
-	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	serverKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -422,7 +422,7 @@ func generateSessionKeys() (*sessionKeys, error) {
 		return nil, err
 	}
 
-	accessKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	accessKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -582,6 +582,7 @@ func NewServer() (*Server, error) {
 	s.tlsConfig = &tls.Config{
 		Certificates:          []tls.Certificate{s.tlsCert},
 		MinVersion:            tls.VersionTLS13,
+		CurvePreferences:      wire.TLSGroups,
 		ClientAuth:            tls.RequireAnyClientCert,
 		VerifyPeerCertificate: s.verifyAccessCert,
 	}
